@@ -524,10 +524,19 @@ class AIBot:
                                                 sender.get("last_name")] if p)
                     uname = f" @{sender['username']}" if sender.get("username") else ""
                     try:
+                        from datetime import datetime
+                        from zoneinfo import ZoneInfo
+                        expiry = datetime.fromtimestamp(
+                            int(time.time()) + seconds,
+                            ZoneInfo("Asia/Kolkata")).strftime(
+                            "%d %b %Y, %I:%M %p IST")
                         self.send(self.owner_id,
-                                  f"🎟️ Code redeemed by {name or 'Unknown'}{uname}\n"
+                                  f"🎟️ Key redeemed\n"
+                                  f"Name: {name or 'Unknown'}\n"
+                                  f"Username: {uname.strip() or 'none'}\n"
                                   f"User ID: {sender_id}\n"
-                                  f"Duration: {format_duration(seconds)}")
+                                  f"Duration: {format_duration(seconds)}\n"
+                                  f"Expires: {expiry}")
                     except Exception:
                         pass
             else:
