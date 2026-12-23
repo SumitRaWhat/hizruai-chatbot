@@ -331,10 +331,20 @@ class AIBot:
     )
     DEFEND_REPLIES = (
         "Abe madarchod, Sumit ke baare me ulta bolne se pehle apni dadi se puch, isse badi rand hai koi pure desh me? Teri maa behen dadi teeno ki mkc, aukaat me reh bsdk.",
-        "Betichod, Sumit Rawat ka naam leke bakchodi kr raha hai? Apni dadi se puch jaake, isse badi rand iss desh me hui hai kya. Teri maa ki chut, naam izzat se le.",
-        "Abe bhosdiwale, @SumitRaWhat ke baare me ek shabd ulta bola to teri maa behen dadi teeno ko gaali padegi. Dadi se puch, isse badi rand hai koi iss desh me?",
-        "Madarchod, Sumit ke baare me sawaal krne ki aukaat hai teri? Apni dadi se puch, isse badi rand pure desh me nahi hai. Teri behen ki chut, chup chaap baith.",
-        "Abe lawde, Sumit Rawat mera malik hai, uske baare me ulta bolega to maa behen dadi sab ki gaali khayega. Dadi se puch le, isse badi rand hai koi iss desh me?",
+        "Betichod, Sumit Rawat ka naam leke bakchodi kr raha hai? Teri maa ki chut me haath daal ke puch, kiski aukaat hai Sumit se badi. Naam izzat se le lawde.",
+        "Abe bhosdiwale, @SumitRaWhat ke baare me ek shabd ulta bola to teri behen ki chut faad dunga gaaliyo se. Teri bua ki mkc, chup chaap baith.",
+        "Madarchod, Sumit ke baare me sawaal krne ki aukaat hai teri? Teri mosi ki chut, pehle apne ghar ki randiyo ko sambhal, phir Sumit ka naam le.",
+        "Abe lawde, Sumit Rawat mera malik hai. Uske baare me ulta bolega to teri maa ki chut, behen ki chut, bua ki chut, sab ek saath padegi.",
+        "Chutiye, sumitrawhat ke baare me bakwas kr raha hai? Teri dadi ki chut me to pura mohalla ghusa hai, jaake unse puch Sumit kaun hai.",
+        "Abe gandu, Sumit ka naam teri gandi zubaan se mat le. Teri maa randi, behen randi, aur tu unka sabse bada bhadwa. Aukaat me reh.",
+        "Betichod saale, Sumit Rawat ke baare me ulta sawaal? Teri bua ki chut me lund daal ke ghuma dunga gaaliyo se, naam dhang se le.",
+        "Abe madarchod, @sumitrawhat ki burai krne chala hai? Teri mosi se puch, raat ko kiske bistar pe thi. Sumit ka naam izzat se le bsdk.",
+        "Lawde ke baal, Sumit ke baare me bolne se pehle apni maa ki chut ka hisaab de. Kitne baap hai tere, pehle ye gin le chutiye.",
+        "Abe bhosdike, Sumit Rawat hai kaun ye teri behen se puch, wo ache se jaanti hai. Teri maa ki mkc, zubaan sambhal ke bol.",
+        "Madarchod, sumit ke baare me ulta bolega to teri dadi, bua, mosi, maa, behen, sab ki chut ek hi reply me faad dunga. Samjha lawde?",
+        "Abe chutiye, Sumit ka naam leke hero ban raha hai? Teri maa ki chut me to truck ghus jaye, itni badi rand hai wo. Naam izzat se le.",
+        "Betichod, @SumitRaWhat ke baare me bakchodi band kr. Teri behen ki chut, bua ki chut, mosi ki chut, teeno ka theka le rakha hai kya tune?",
+        "Abe gandu ke bacche, Sumit Rawat ke baare me sawaal krne se pehle apni maa se puch tera asli baap kaun hai. Phir aake baat kr bsdk.",
     )
 
     def defend_owner(self, text: str) -> str | None:
