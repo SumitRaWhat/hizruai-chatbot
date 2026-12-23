@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gemini AI chat bot for Telegram with owner approval.
+"""HizruAi - a private Telegram AI chatbot by Sumit Rawat.
 
 Only the owner and users the owner approves for a limited time can use it.
 Owner commands:
@@ -8,8 +8,8 @@ Owner commands:
   /users                          approved + pending users
   /ping
 
-Secrets never live in files: the bot token comes from the Secure Vault
-surrogate custom.telegram-ai-bot and the Gemini key from custom.gemini.
+Configuration comes from environment variables:
+  BOT_TOKEN, OWNER_TELEGRAM_ID, AI_API_KEY, AI_MODEL, AI_BASE_URL
 """
 from __future__ import annotations
 
@@ -57,10 +57,10 @@ def format_duration(seconds: float) -> str:
     return " ".join(parts)
 
 
-GEMINI_USAGE_PATH = Path("/home/hatch/workspace/gemini-usage/usage.json")
+USAGE_PATH = BASE_DIR / "usage.json"
 
 
-def record_gemini_usage(source: str, usage: dict | None = None,
+def record_ai_usage(source: str, usage: dict | None = None,
                         error: str = "") -> None:
     """Append one Gemini request to the shared usage counter file."""
     try:
@@ -68,8 +68,8 @@ def record_gemini_usage(source: str, usage: dict | None = None,
         from zoneinfo import ZoneInfo
         day = datetime.now(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d")
         data = {}
-        if GEMINI_USAGE_PATH.exists():
-            data = json.loads(GEMINI_USAGE_PATH.read_text(encoding="utf-8"))
+        if USAGE_PATH.exists():
+            data = json.loads(USAGE_PATH.read_text(encoding="utf-8"))
         today = data.setdefault(day, {"requests": 0, "prompt_tokens": 0,
                                       "completion_tokens": 0, "errors": 0,
                                       "by_source": {}})
@@ -89,9 +89,9 @@ def record_gemini_usage(source: str, usage: dict | None = None,
         # keep last 14 days only
         for old in sorted(data)[:-14]:
             data.pop(old, None)
-        tmp = GEMINI_USAGE_PATH.with_suffix(".tmp")
+        tmp = USAGE_PATH.with_suffix(".tmp")
         tmp.write_text(json.dumps(data), encoding="utf-8")
-        tmp.replace(GEMINI_USAGE_PATH)
+        tmp.replace(USAGE_PATH)
     except Exception:
         pass
 
@@ -128,13 +128,8 @@ class TelegramAPI:
         self.token = token
 
     def _url(self, method: str) -> str:
-        if self.token:
-            return f"{API_ROOT}/bot{self.token}/{method}"
-        sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
-        from dynamic_credentials import dynamic_credential_entry
-        entry = dynamic_credential_entry("custom.telegram-ai-bot")
-        # Surrogate must stay unquoted in the path.
-        return f"{API_ROOT}/bot{entry['surrogate']}/{method}"
+        token = self.token or os.getenv("BOT_TOKEN", "")
+        return f"{API_ROOT}/bot{token}/{method}"
 
     def call(self, method: str, payload: dict[str, Any] | None = None,
              timeout: int = 40) -> Any:
@@ -300,12 +295,6 @@ class AIBot:
             api_key = os.getenv("AI_API_KEY", "").strip()
             if api_key:
                 request.add_header("Authorization", f"Bearer {api_key}")
-            else:
-                sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
-                from dynamic_credentials import add_surrogate_to_request
-                add_surrogate_to_request(
-                    request, "custom.gemini",
-                    allowed_hosts=["generativelanguage.googleapis.com"])
 
             class NoRedirect(urllib.request.HTTPRedirectHandler):
                 def redirect_request(self, *args, **kwargs):
@@ -314,7 +303,7 @@ class AIBot:
             opener = urllib.request.build_opener(NoRedirect())
             with opener.open(request, timeout=60) as response:
                 result = json.loads(response.read().decode("utf-8"))
-            record_gemini_usage("ai-bot", result.get("usage"))
+            record_ai_usage("ai-bot", result.get("usage"))
             reply = result["choices"][0]["message"]["content"].strip()
             reply = re.sub(r"\bGemini\b", "HizruAi", reply, flags=re.IGNORECASE)
             reply = re.sub(r"\bGoogle AI\b", "HizruAi", reply, flags=re.IGNORECASE)
@@ -324,7 +313,7 @@ class AIBot:
                 del history[:-12]
             return reply or None
         except Exception as exc:
-            record_gemini_usage("ai-bot", error=str(exc))
+            record_ai_usage("ai-bot", error=str(exc))
             print(f"AI reply failed: {exc}", file=sys.stderr)
             return None
 
@@ -392,9 +381,9 @@ class AIBot:
             from zoneinfo import ZoneInfo
             day = datetime.now(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d")
             data = {}
-            if GEMINI_USAGE_PATH.exists():
+            if USAGE_PATH.exists():
                 try:
-                    data = json.loads(GEMINI_USAGE_PATH.read_text(encoding="utf-8"))
+                    data = json.loads(USAGE_PATH.read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError):
                     data = {}
             today = data.get(day) or {}
