@@ -401,7 +401,7 @@ class AIBot:
                 pass
             return
 
-        if is_owner and (text.startswith("/revoke")
+        if is_owner and (text == "/revoke" or text.startswith("/revoke ")
                          or text.startswith("/unapprove")):
             parts = text.split()
             if len(parts) != 2 or not parts[1].isdigit():
