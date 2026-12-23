@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
-"""HizruAi - private Telegram chatbot.
+"""Gemini AI chat bot for Telegram with owner approval.
 
-Only the owner and users approved by the owner can use this bot.
-Approval can be given for minutes, hours, days, weeks, months or years,
-directly with /approve or through redeem codes.
+Only the owner and users the owner approves for a limited time can use it.
+Owner commands:
+  /approve <user_id> <duration>   duration like 1h, 1d, 1w, 1m, 1y
+  /revoke <user_id>
+  /users                          approved + pending users
+  /ping
 
-Config comes from environment variables:
-  BOT_TOKEN           Telegram bot token from BotFather
-  OWNER_TELEGRAM_ID   numeric Telegram user id of the owner
-  AI_API_KEY          API key for the chat model
-  AI_MODEL            model name
-  AI_BASE_URL         OpenAI-compatible base URL
-
-By Sumit Rawat (@SumitRaWhat)
+Secrets never live in files: the bot token comes from the Secure Vault
+surrogate custom.telegram-ai-bot and the Gemini key from custom.gemini.
 """
 from __future__ import annotations
 
@@ -60,19 +57,19 @@ def format_duration(seconds: float) -> str:
     return " ".join(parts)
 
 
-USAGE_PATH = BASE_DIR / "usage.json"
+GEMINI_USAGE_PATH = Path("/home/hatch/workspace/gemini-usage/usage.json")
 
 
-def record_usage(source: str, usage: dict | None = None,
+def record_gemini_usage(source: str, usage: dict | None = None,
                         error: str = "") -> None:
-    """Count one AI request in the local usage file."""
+    """Append one Gemini request to the shared usage counter file."""
     try:
         from datetime import datetime
         from zoneinfo import ZoneInfo
         day = datetime.now(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d")
         data = {}
-        if USAGE_PATH.exists():
-            data = json.loads(USAGE_PATH.read_text(encoding="utf-8"))
+        if GEMINI_USAGE_PATH.exists():
+            data = json.loads(GEMINI_USAGE_PATH.read_text(encoding="utf-8"))
         today = data.setdefault(day, {"requests": 0, "prompt_tokens": 0,
                                       "completion_tokens": 0, "errors": 0,
                                       "by_source": {}})
@@ -92,9 +89,9 @@ def record_usage(source: str, usage: dict | None = None,
         # keep last 14 days only
         for old in sorted(data)[:-14]:
             data.pop(old, None)
-        tmp = USAGE_PATH.with_suffix(".tmp")
+        tmp = GEMINI_USAGE_PATH.with_suffix(".tmp")
         tmp.write_text(json.dumps(data), encoding="utf-8")
-        tmp.replace(USAGE_PATH)
+        tmp.replace(GEMINI_USAGE_PATH)
     except Exception:
         pass
 
@@ -131,10 +128,13 @@ class TelegramAPI:
         self.token = token
 
     def _url(self, method: str) -> str:
-        token = self.token or os.getenv("BOT_TOKEN", "")
-        if not token:
-            raise RuntimeError("BOT_TOKEN is not set")
-        return f"{API_ROOT}/bot{token}/{method}"
+        if self.token:
+            return f"{API_ROOT}/bot{self.token}/{method}"
+        sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+        from dynamic_credentials import dynamic_credential_entry
+        entry = dynamic_credential_entry("custom.telegram-ai-bot")
+        # Surrogate must stay unquoted in the path.
+        return f"{API_ROOT}/bot{entry['surrogate']}/{method}"
 
     def call(self, method: str, payload: dict[str, Any] | None = None,
              timeout: int = 40) -> Any:
@@ -248,7 +248,7 @@ class AIBot:
         self.approve(user_id, seconds)
         return seconds
 
-    # ---------- AI replies ----------
+    # ---------- Gemini ----------
     def ai_reply(self, text: str, chat_key: str) -> str | None:
         model = os.getenv("AI_MODEL", "").strip()
         if not model:
@@ -298,9 +298,14 @@ class AIBot:
             headers={"Content-Type": "application/json"}, method="POST")
         try:
             api_key = os.getenv("AI_API_KEY", "").strip()
-            if not api_key:
-                raise RuntimeError("AI_API_KEY is not set")
-            request.add_header("Authorization", f"Bearer {api_key}")
+            if api_key:
+                request.add_header("Authorization", f"Bearer {api_key}")
+            else:
+                sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+                from dynamic_credentials import add_surrogate_to_request
+                add_surrogate_to_request(
+                    request, "custom.gemini",
+                    allowed_hosts=["generativelanguage.googleapis.com"])
 
             class NoRedirect(urllib.request.HTTPRedirectHandler):
                 def redirect_request(self, *args, **kwargs):
@@ -309,7 +314,7 @@ class AIBot:
             opener = urllib.request.build_opener(NoRedirect())
             with opener.open(request, timeout=60) as response:
                 result = json.loads(response.read().decode("utf-8"))
-            record_usage("ai-bot", result.get("usage"))
+            record_gemini_usage("ai-bot", result.get("usage"))
             reply = result["choices"][0]["message"]["content"].strip()
             reply = re.sub(r"\bGemini\b", "HizruAi", reply, flags=re.IGNORECASE)
             reply = re.sub(r"\bGoogle AI\b", "HizruAi", reply, flags=re.IGNORECASE)
@@ -319,9 +324,37 @@ class AIBot:
                 del history[:-12]
             return reply or None
         except Exception as exc:
-            record_usage("ai-bot", error=str(exc))
+            record_gemini_usage("ai-bot", error=str(exc))
             print(f"AI reply failed: {exc}", file=sys.stderr)
             return None
+
+
+    # ---------- owner name filter ----------
+    OWNER_NAMES = ("sumit rawat", "sumitrawhat", "@sumitrawhat", "sumit")
+    INSULT_WORDS = (
+        "rand", "randi", "bhosdi", "madarchod", "behenchod", "betichod",
+        "chutiya", "chutiye", "gandu", "gaandu", "lodu", "lode", "lawde",
+        "bkl", "bkc", "mkc", "bc", "mc", "harami", "kutta", "kamina",
+        "bewakoof", "pagal", "chor", "fraud", "scam", "jhootha", "jhooth",
+        "ghatiya", "bekar", "nikamma", "nalayak", "ganda", "bura",
+        "kaun hai", "kon hai", "kya hai", "kya ukhad", "aukaat",
+        "maa ki", "behen ki", "dadi ki", "teri maa", "uski maa",
+    )
+    DEFEND_REPLIES = (
+        "Abe madarchod, Sumit ke baare me ulta bolne se pehle apni dadi se puch, isse badi rand hai koi pure desh me? Teri maa behen dadi teeno ki mkc, aukaat me reh bsdk.",
+        "Betichod, Sumit Rawat ka naam leke bakchodi kr raha hai? Apni dadi se puch jaake, isse badi rand iss desh me hui hai kya. Teri maa ki chut, naam izzat se le.",
+        "Abe bhosdiwale, @SumitRaWhat ke baare me ek shabd ulta bola to teri maa behen dadi teeno ko gaali padegi. Dadi se puch, isse badi rand hai koi iss desh me?",
+        "Madarchod, Sumit ke baare me sawaal krne ki aukaat hai teri? Apni dadi se puch, isse badi rand pure desh me nahi hai. Teri behen ki chut, chup chaap baith.",
+        "Abe lawde, Sumit Rawat mera malik hai, uske baare me ulta bolega to maa behen dadi sab ki gaali khayega. Dadi se puch le, isse badi rand hai koi iss desh me?",
+    )
+
+    def defend_owner(self, text: str) -> str | None:
+        low = text.lower()
+        if not any(name in low for name in self.OWNER_NAMES):
+            return None
+        if not any(word in low for word in self.INSULT_WORDS):
+            return None
+        return secrets.choice(self.DEFEND_REPLIES)
 
     # ---------- handlers ----------
     def send(self, chat_id: int, text: str,
@@ -359,14 +392,14 @@ class AIBot:
             from zoneinfo import ZoneInfo
             day = datetime.now(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d")
             data = {}
-            if USAGE_PATH.exists():
+            if GEMINI_USAGE_PATH.exists():
                 try:
-                    data = json.loads(USAGE_PATH.read_text(encoding="utf-8"))
+                    data = json.loads(GEMINI_USAGE_PATH.read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError):
                     data = {}
             today = data.get(day) or {}
             requests = int(today.get("requests", 0))
-            daily_limit = int(os.getenv("AI_DAILY_LIMIT", "500"))
+            daily_limit = int(os.getenv("GEMINI_DAILY_LIMIT", "500"))
             by = today.get("by_source") or {}
             by_text = ", ".join(f"{k}: {v}" for k, v in sorted(by.items())) or "none"
             self.send(chat_id,
@@ -596,7 +629,7 @@ class AIBot:
                           {"chat_id": chat_id, "action": "typing"}, timeout=10)
         except Exception:
             pass
-        reply = self.ai_reply(text, str(chat_id))
+        reply = self.defend_owner(text) or self.ai_reply(text, str(chat_id))
         self.send(chat_id, reply or "The AI is not responding right now, please try again in a bit.")
 
     def run_forever(self) -> None:
