@@ -41,6 +41,10 @@ usage tracking, and a personality that talks like its owner.
 3. Set `OWNER_TELEGRAM_ID` to the owner's Telegram user ID.
 4. Run `python3 bot.py`.
 
+## Hosting
+
+Step-by-step guides for Termux, Linux and Windows are in [HOSTING.md](HOSTING.md).
+
 ## Credits
 
 Created and owned by **Sumit Rawat** ([@SumitRaWhat](https://t.me/SumitRaWhat)).
