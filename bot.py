@@ -239,7 +239,7 @@ class AIBot:
     def redeem_code(self, code: str, user_id: int) -> int | None:
         codes = self.state.data.get("redeem_codes") or {}
         record = codes.get(self._code_hash(code))
-        if not record or record.get("used_by"):
+        if not record or record.get("used_by") or record.get("revoked"):
             return None
         seconds = int(record["duration_seconds"])
         record["used_by"] = user_id
@@ -438,9 +438,22 @@ class AIBot:
                       parse_mode="Markdown")
             return
 
+        if is_owner and text.startswith("/revokecodes"):
+            codes = self.state.data.get("redeem_codes") or {}
+            count = 0
+            for record in codes.values():
+                if not record.get("used_by") and not record.get("revoked"):
+                    record["revoked"] = True
+                    record["revoked_at"] = int(time.time())
+                    count += 1
+            self.state.save()
+            self.send(chat_id, f"🚫 Revoked {count} unused code(s). "
+                               "They can no longer be redeemed.")
+            return
+
         if is_owner and text.startswith("/codes"):
             codes = self.state.data.get("redeem_codes") or {}
-            unused = [r for r in codes.values() if not r.get("used_by")]
+            unused = [r for r in codes.values() if not r.get("used_by") and not r.get("revoked")]
             used = [r for r in codes.values() if r.get("used_by")]
             lines = [f"🎟️ Redeem codes: {len(unused)} unused, {len(used)} used"]
             for r in unused[:50]:
@@ -604,6 +617,7 @@ class AIBot:
                         ("unapprove", "Remove approval: /unapprove <id>"),
                         ("gencode", "Generate redeem codes: /gencode <duration> [count]"),
                         ("codes", "List redeem code status"),
+                        ("revokecodes", "Revoke all unused redeem codes"),
                         ("users", "List approved and pending users")]]
                 self.api.call("setMyCommands", {"commands": admin, "scope": {
                     "type": "chat", "chat_id": self.owner_id}})

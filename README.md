@@ -45,6 +45,8 @@ usage tracking, and a personality that talks like its owner.
 
 Step-by-step guides for Termux, Linux and Windows are in [HOSTING.md](HOSTING.md).
 
+Admins can revoke every unused code at once with `/revokecodes`.
+
 ## Credits
 
 Created and owned by **Sumit Rawat** ([@SumitRaWhat](https://t.me/SumitRaWhat)).
