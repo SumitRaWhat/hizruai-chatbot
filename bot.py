@@ -21,6 +21,7 @@ import secrets
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -355,6 +356,39 @@ class AIBot:
             return None
         return secrets.choice(self.DEFEND_REPLIES)
 
+
+    # ---------- lyrics ----------
+    def lyrics_reply(self, text: str) -> str | None:
+        low = text.lower().strip()
+        query = None
+        if low.startswith("/lyrics"):
+            query = text[len("/lyrics"):].strip()
+        elif "lyrics" in low or "lyric" in low:
+            cleaned = re.sub(r"\b(lyrics|lyric|bhejo|bhej|do|de|send|please|"
+                             r"ke|ka|ki|of|song|gana|gaana|wala|wali)\b",
+                             " ", low)
+            query = re.sub(r"\s+", " ", cleaned).strip(" ?!.")
+        if not query:
+            return None
+        try:
+            url = ("https://lrclib.net/api/search?q="
+                   + urllib.parse.quote(query))
+            request = urllib.request.Request(
+                url, headers={"User-Agent": "HizruAi/1.0"})
+            with urllib.request.urlopen(request, timeout=20) as response:
+                results = json.loads(response.read().decode("utf-8"))
+        except Exception as exc:
+            print(f"Lyrics search failed: {exc}", file=sys.stderr)
+            return "Lyrics search nahi ho paya abhi, thodi der baad try kr."
+        for item in results or []:
+            lyrics = (item.get("plainLyrics") or "").strip()
+            if lyrics:
+                title = item.get("trackName") or item.get("name") or query
+                artist = item.get("artistName") or ""
+                head = f"🎵 {title}" + (f" - {artist}" if artist else "")
+                return head + "\n\n" + lyrics
+        return f"'{query}' ke lyrics nahi mile bhai. Sahi gana ka naam likh ke bhej."
+
     # ---------- handlers ----------
     def send(self, chat_id: int, text: str,
              parse_mode: str | None = None) -> None:
@@ -628,7 +662,8 @@ class AIBot:
                           {"chat_id": chat_id, "action": "typing"}, timeout=10)
         except Exception:
             pass
-        reply = self.defend_owner(text) or self.ai_reply(text, str(chat_id))
+        reply = (self.defend_owner(text) or self.lyrics_reply(text)
+                 or self.ai_reply(text, str(chat_id)))
         self.send(chat_id, reply or "The AI is not responding right now, please try again in a bit.")
 
     def run_forever(self) -> None:
@@ -639,7 +674,8 @@ class AIBot:
                 ("redeem", "Redeem a code: /redeem <code>"),
                 ("new", "Start a fresh chat"),
                 ("ping", "Check bot ping and uptime"),
-                ("usage", "Check AI usage")]]
+                ("usage", "Check AI usage"),
+                ("lyrics", "Song lyrics: /lyrics <song name>")]]
         try:
             self.api.call("setMyCommands", {"commands": user_cmds})
             if self.owner_id:
