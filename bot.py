@@ -1,0 +1,639 @@
+#!/usr/bin/env python3
+"""HizruAi - private Telegram chatbot.
+
+Only the owner and users approved by the owner can use this bot.
+Approval can be given for minutes, hours, days, weeks, months or years,
+directly with /approve or through redeem codes.
+
+Config comes from environment variables:
+  BOT_TOKEN           Telegram bot token from BotFather
+  OWNER_TELEGRAM_ID   numeric Telegram user id of the owner
+  AI_API_KEY          API key for the chat model
+  AI_MODEL            model name
+  AI_BASE_URL         OpenAI-compatible base URL
+
+By Sumit Rawat (@SumitRaWhat)
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import hashlib
+import secrets
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+BASE_DIR = Path(__file__).resolve().parent
+STATE_PATH = BASE_DIR / "state.json"
+API_ROOT = "https://api.telegram.org"
+BOT_STARTED_AT = time.time()
+
+DURATION_UNITS = {"min": 60, "m": 60, "h": 3600, "d": 86400, "w": 7 * 86400, "mo": 30 * 86400,
+                  "y": 365 * 86400}
+
+
+def parse_duration(text: str) -> int | None:
+    m = re.fullmatch(r"(\d+)\s*(min|mo|[mhdwy])", (text or "").strip().lower())
+    if not m:
+        return None
+    return int(m.group(1)) * DURATION_UNITS[m.group(2)]
+
+
+def format_duration(seconds: float) -> str:
+    seconds = int(max(seconds, 0))
+    days, rem = divmod(seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    parts = []
+    if days:
+        parts.append(f"{days}d")
+    if hours or days:
+        parts.append(f"{hours}h")
+    if minutes or hours or days:
+        parts.append(f"{minutes}m")
+    parts.append(f"{secs}s")
+    return " ".join(parts)
+
+
+USAGE_PATH = BASE_DIR / "usage.json"
+
+
+def record_usage(source: str, usage: dict | None = None,
+                        error: str = "") -> None:
+    """Count one AI request in the local usage file."""
+    try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        day = datetime.now(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d")
+        data = {}
+        if USAGE_PATH.exists():
+            data = json.loads(USAGE_PATH.read_text(encoding="utf-8"))
+        today = data.setdefault(day, {"requests": 0, "prompt_tokens": 0,
+                                      "completion_tokens": 0, "errors": 0,
+                                      "by_source": {}})
+        today["requests"] = int(today.get("requests", 0)) + 1
+        if usage:
+            today["prompt_tokens"] = int(today.get("prompt_tokens", 0)) + int(
+                usage.get("prompt_tokens") or usage.get("promptTokenCount") or 0)
+            today["completion_tokens"] = int(
+                today.get("completion_tokens", 0)) + int(
+                usage.get("completion_tokens")
+                or usage.get("candidatesTokenCount") or 0)
+        if error:
+            today["errors"] = int(today.get("errors", 0)) + 1
+            today["last_error"] = error[:200]
+        by = today.setdefault("by_source", {})
+        by[source] = int(by.get(source, 0)) + 1
+        # keep last 14 days only
+        for old in sorted(data)[:-14]:
+            data.pop(old, None)
+        tmp = USAGE_PATH.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        tmp.replace(USAGE_PATH)
+    except Exception:
+        pass
+
+
+class State:
+    def __init__(self, path: Path = STATE_PATH) -> None:
+        self.path = path
+        self.data: dict[str, Any] = {"offset": 0, "approved": {}, "pending": {}}
+        if path.exists():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    self.data.update(loaded)
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    def save(self) -> None:
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+        tmp.replace(self.path)
+
+    @property
+    def offset(self) -> int:
+        return int(self.data.get("offset", 0))
+
+    @offset.setter
+    def offset(self, value: int) -> None:
+        self.data["offset"] = value
+
+
+class TelegramAPI:
+    def __init__(self, token: str | None = None) -> None:
+        self.token = token
+
+    def _url(self, method: str) -> str:
+        token = self.token or os.getenv("BOT_TOKEN", "")
+        if not token:
+            raise RuntimeError("BOT_TOKEN is not set")
+        return f"{API_ROOT}/bot{token}/{method}"
+
+    def call(self, method: str, payload: dict[str, Any] | None = None,
+             timeout: int = 40) -> Any:
+        request = urllib.request.Request(
+            self._url(method),
+            data=json.dumps(payload or {}).encode("utf-8"),
+            headers={"Content-Type": "application/json"}, method="POST")
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                raise RuntimeError("redirect refused")
+
+        opener = urllib.request.build_opener(NoRedirect())
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                result = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"Telegram {method} failed: HTTP {exc.code} {detail}") from exc
+        if not result.get("ok"):
+            raise RuntimeError(f"Telegram {method} failed: {result}")
+        return result.get("result")
+
+
+class AIBot:
+    def __init__(self, api: TelegramAPI, state: State | None = None) -> None:
+        self.api = api
+        self.state = state or State()
+        owner_env = os.getenv("OWNER_TELEGRAM_ID", "").strip()
+        self.owner_id = int(owner_env) if owner_env.isdigit() else None
+        self._history: dict[str, list[dict[str, str]]] = {}
+
+    # ---------- approval ----------
+    def is_approved(self, user_id: int | None) -> bool:
+        if user_id is None:
+            return False
+        if self.owner_id is not None and user_id == self.owner_id:
+            return True
+        record = (self.state.data.get("approved") or {}).get(str(user_id))
+        if not record:
+            return False
+        return int(record.get("expires_at", 0)) > int(time.time())
+
+    def approve(self, user_id: int, seconds: int) -> int:
+        expires = int(time.time()) + seconds
+        self.state.data.setdefault("approved", {})[str(user_id)] = {
+            "expires_at": expires,
+            "approved_at": int(time.time()),
+        }
+        (self.state.data.get("pending") or {}).pop(str(user_id), None)
+        self.state.save()
+        return expires
+
+    def revoke(self, user_id: int) -> bool:
+        existed = (self.state.data.get("approved") or {}).pop(str(user_id), None)
+        self.state.save()
+        return existed is not None
+
+    def note_pending(self, sender: dict[str, Any]) -> bool:
+        """Record a pending user. Returns True if owner should be notified."""
+        user_id = sender.get("id")
+        if user_id is None:
+            return False
+        pending = self.state.data.setdefault("pending", {})
+        record = pending.get(str(user_id)) or {}
+        notified = self.state.data.setdefault("notified_starts", {})
+        first_time = str(user_id) not in notified
+        record.update({
+            "name": " ".join(p for p in [sender.get("first_name"),
+                                         sender.get("last_name")] if p),
+            "username": sender.get("username"),
+            "last_seen_at": int(time.time()),
+        })
+        notify = first_time
+        if notify:
+            notified[str(user_id)] = int(time.time())
+            record["last_notified_at"] = int(time.time())
+        pending[str(user_id)] = record
+        self.state.save()
+        return notify
+
+
+    # ---------- redeem codes ----------
+    @staticmethod
+    def _code_hash(code: str) -> str:
+        return hashlib.sha256(code.strip().upper().encode()).hexdigest()
+
+    def make_code(self, seconds: int) -> str:
+        alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+        raw = "".join(secrets.choice(alphabet) for _ in range(8))
+        code = f"HIZRU-{raw[:4]}-{raw[4:]}"
+        codes = self.state.data.setdefault("redeem_codes", {})
+        codes[self._code_hash(code)] = {
+            "code": code,
+            "duration_seconds": seconds,
+            "created_at": int(time.time()),
+            "used_by": None,
+        }
+        self.state.save()
+        return code
+
+    def redeem_code(self, code: str, user_id: int) -> int | None:
+        codes = self.state.data.get("redeem_codes") or {}
+        record = codes.get(self._code_hash(code))
+        if not record or record.get("used_by"):
+            return None
+        seconds = int(record["duration_seconds"])
+        record["used_by"] = user_id
+        record["used_at"] = int(time.time())
+        self.state.save()
+        self.approve(user_id, seconds)
+        return seconds
+
+    # ---------- AI replies ----------
+    def ai_reply(self, text: str, chat_key: str) -> str | None:
+        model = os.getenv("AI_MODEL", "").strip()
+        if not model:
+            return None
+        base_url = os.getenv(
+            "AI_BASE_URL",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+        ).rstrip("/")
+        style_notes = ""
+        try:
+            style_notes = (Path(__file__).parent / "sumit-style.txt").read_text(
+                encoding="utf-8")[:2000]
+        except OSError:
+            pass
+        history = self._history.setdefault(chat_key, [])
+        messages = [{
+            "role": "system",
+            "content": (
+                "You are HizruAi, a helpful AI assistant inside Telegram. "
+                "Your name is HizruAi and you always identify as HizruAi. "
+                "Never mention Gemini, Google, or any underlying model or "
+                "provider, even if asked what model you are; just say you "
+                "are HizruAi. You talk exactly like Sumit: rough, desi, "
+                "friend-style Hinglish with natural gaali when the user "
+                "writes Hinglish or swears. Examples of your style: user "
+                "says 'accha lode' you reply 'ha lode'; user says 'teri bkc' "
+                "you reply 'teri mkc'. Mirror the user's energy and gaali "
+                "level, never start heavy abuse on a polite user, and never "
+                "use slurs or threats. Keep replies SHORT: 1-3 lines, "
+                "chat-style, no long paragraphs, unless the user clearly "
+                "asks for a detailed answer. Use Hinglish spellings like "
+                "kr, mene, bhot, kese, khuch. Never use the word 'scene'. "
+                "Reply in the same language as the user: Hinglish if "
+                "they write Hinglish, English if they write English, Hindi "
+                "script if they write Devanagari. " + style_notes + " Be direct, clear and "
+                "practical. Use short paragraphs and simple lists when "
+                "useful. Do not use markdown tables. Never claim to be human."
+            ),
+        }]
+        messages.extend(history[-10:])
+        messages.append({"role": "user", "content": text})
+        payload = {"model": model, "messages": messages,
+                   "temperature": 0.7, "max_tokens": 1200}
+        request = urllib.request.Request(
+            f"{base_url}/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            api_key = os.getenv("AI_API_KEY", "").strip()
+            if not api_key:
+                raise RuntimeError("AI_API_KEY is not set")
+            request.add_header("Authorization", f"Bearer {api_key}")
+
+            class NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, *args, **kwargs):
+                    raise RuntimeError("redirect refused")
+
+            opener = urllib.request.build_opener(NoRedirect())
+            with opener.open(request, timeout=60) as response:
+                result = json.loads(response.read().decode("utf-8"))
+            record_usage("ai-bot", result.get("usage"))
+            reply = result["choices"][0]["message"]["content"].strip()
+            reply = re.sub(r"\bGemini\b", "HizruAi", reply, flags=re.IGNORECASE)
+            reply = re.sub(r"\bGoogle AI\b", "HizruAi", reply, flags=re.IGNORECASE)
+            if reply:
+                history.append({"role": "user", "content": text})
+                history.append({"role": "assistant", "content": reply})
+                del history[:-12]
+            return reply or None
+        except Exception as exc:
+            record_usage("ai-bot", error=str(exc))
+            print(f"AI reply failed: {exc}", file=sys.stderr)
+            return None
+
+    # ---------- handlers ----------
+    def send(self, chat_id: int, text: str,
+             parse_mode: str | None = None) -> None:
+        for i in range(0, len(text), 3900):
+            payload = {"chat_id": chat_id, "text": text[i:i + 3900]}
+            if parse_mode:
+                payload["parse_mode"] = parse_mode
+            self.api.call("sendMessage", payload)
+
+    def handle_message(self, message: dict[str, Any]) -> None:
+        chat_id = (message.get("chat") or {}).get("id")
+        sender = message.get("from") or {}
+        sender_id = sender.get("id")
+        text = (message.get("text") or "").strip()
+        if chat_id is None or sender_id is None:
+            return
+        is_owner = self.owner_id is not None and sender_id == self.owner_id
+
+        if text.startswith("/ping") and self.is_approved(sender_id):
+            started = time.time()
+            try:
+                self.api.call("getMe", timeout=15)
+                ping = f"{int((time.time() - started) * 1000)} ms"
+            except Exception:
+                ping = "API is slow right now"
+            self.send(chat_id,
+                      f"🏓 Pong! Ping: {ping}\n"
+                      f"🤖 Bot uptime: {format_duration(time.time() - BOT_STARTED_AT)}")
+            return
+
+
+        if text.startswith("/usage") and self.is_approved(sender_id):
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            day = datetime.now(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d")
+            data = {}
+            if USAGE_PATH.exists():
+                try:
+                    data = json.loads(USAGE_PATH.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    data = {}
+            today = data.get(day) or {}
+            requests = int(today.get("requests", 0))
+            daily_limit = int(os.getenv("AI_DAILY_LIMIT", "500"))
+            by = today.get("by_source") or {}
+            by_text = ", ".join(f"{k}: {v}" for k, v in sorted(by.items())) or "none"
+            self.send(chat_id,
+                      f"📊 HizruAi usage (today, Pacific date {day})\n"
+                      f"Requests: {requests} / ~{daily_limit} (approx free limit)\n"
+                      f"Remaining approx: {max(daily_limit - requests, 0)}\n"
+                      f"Prompt tokens: {int(today.get('prompt_tokens', 0)):,}\n"
+                      f"Reply tokens: {int(today.get('completion_tokens', 0)):,}\n"
+                      f"Errors: {int(today.get('errors', 0))}\n"
+                      f"By source: {by_text}\n"
+                      "Model: HizruAi\n"
+                      "Note: this is the count from our bots. The exact limit is "
+                      "shown on the AI Studio rate-limit page, and it resets at "
+                      "midnight Pacific "
+                      "(approx 1:30 PM IST).")
+            return
+
+        if is_owner and text.startswith("/approve"):
+            parts = text.split()
+            if len(parts) != 3 or not parts[1].isdigit() or not parse_duration(parts[2]):
+                self.send(chat_id, "Format: /approve <user_id> <duration>\n"
+                                   "Duration: 10m (minutes), 1h, 1d, 1w, 1mo (month), 1y")
+                return
+            user_id, seconds = int(parts[1]), parse_duration(parts[2])
+            self.approve(user_id, seconds)
+            self.send(chat_id, f"✅ User {user_id} approved for "
+                               f"{format_duration(seconds)}.")
+            try:
+                self.send(user_id, "✅ You have been approved to use this bot. "
+                                   "Send a message and the AI will reply.")
+            except Exception:
+                pass
+            return
+
+        if is_owner and (text.startswith("/revoke")
+                         or text.startswith("/unapprove")):
+            parts = text.split()
+            if len(parts) != 2 or not parts[1].isdigit():
+                self.send(chat_id, "Format: /unapprove <user_id>")
+                return
+            done = self.revoke(int(parts[1]))
+            self.send(chat_id, f"{'✅ Unapproved' if done else 'This user was not in the approved list'}: {parts[1]}")
+            if done:
+                try:
+                    self.send(int(parts[1]),
+                              "Sorry, your approval has been removed by the "
+                              "admin. Please get permission/approval from "
+                              "@SumitRaWhat to use this bot again.")
+                except Exception:
+                    pass
+            return
+
+
+        if is_owner and text.startswith("/gencode"):
+            parts = text.split()
+            if len(parts) < 2 or not parse_duration(parts[1]):
+                self.send(chat_id, "Format: /gencode <duration> [count]\n"
+                                   "Example: /gencode 1d 5  (5 codes of 1 day)\n"
+                                   "Duration: 10m (minutes), 1h, 1d, 1w, 1mo (month), 1y")
+                return
+            seconds = parse_duration(parts[1])
+            count = 1
+            if len(parts) >= 3 and parts[2].isdigit():
+                count = max(1, min(int(parts[2]), 50))
+            codes = [self.make_code(seconds) for _ in range(count)]
+            self.send(chat_id,
+                      f"🎟️ {count} redeem code(s) for {format_duration(seconds)}:\n"
+                      + "\n".join(f"`/redeem {c}`" for c in codes),
+                      parse_mode="Markdown")
+            return
+
+        if is_owner and text.startswith("/codes"):
+            codes = self.state.data.get("redeem_codes") or {}
+            unused = [r for r in codes.values() if not r.get("used_by")]
+            used = [r for r in codes.values() if r.get("used_by")]
+            lines = [f"🎟️ Redeem codes: {len(unused)} unused, {len(used)} used"]
+            for r in unused[:50]:
+                dur = format_duration(int(r["duration_seconds"]))
+                if r.get("code"):
+                    lines.append(f"`/redeem {r['code']}` ({dur})")
+                else:
+                    lines.append(f"- {dur} code (created before code listing)")
+            if not unused:
+                lines.append("- no unused codes")
+            self.send(chat_id, "\n".join(lines), parse_mode="Markdown")
+            return
+
+        if is_owner and text.startswith("/users"):
+            now = int(time.time())
+            lines = ["Approved users:"]
+            approved = self.state.data.get("approved") or {}
+            active = [(uid, r) for uid, r in approved.items()
+                      if int(r.get("expires_at", 0)) > now]
+            if active:
+                for uid, r in active:
+                    lines.append(f"- {uid} (remaining: {format_duration(int(r['expires_at']) - now)})")
+            else:
+                lines.append("- none")
+            lines.append("\nPending (waiting for approval):")
+            pending = self.state.data.get("pending") or {}
+            if pending:
+                for uid, r in pending.items():
+                    uname = f" @{r['username']}" if r.get("username") else ""
+                    lines.append(f"- {r.get('name') or 'Unknown'}{uname} id: {uid}")
+            else:
+                lines.append("- none")
+            self.send(chat_id, "\n".join(lines))
+            return
+
+        if text.startswith("/new") and self.is_approved(sender_id):
+            self._history.pop(str(chat_id), None)
+            self.send(chat_id, "New chat started. What would you like to ask?")
+            return
+
+
+
+        if text.startswith("/mykey"):
+            if sender_id == self.owner_id:
+                self.send(chat_id, "👑 You are the admin. Permanent access, no key needed.")
+                return
+            record = (self.state.data.get("approved") or {}).get(str(sender_id))
+            now = int(time.time())
+            if record and int(record.get("expires_at", 0)) > now:
+                expires = int(record["expires_at"])
+                from datetime import datetime
+                from zoneinfo import ZoneInfo
+                when = datetime.fromtimestamp(
+                    expires, ZoneInfo("Asia/Kolkata")).strftime(
+                    "%d %b %Y, %I:%M %p IST")
+                self.send(chat_id,
+                          f"✅ Key status: Active\n"
+                          f"Remaining: {format_duration(expires - now)}\n"
+                          f"Expires: {when}")
+            elif record:
+                self.send(chat_id, "⏰ Key status: Expired.\n"
+                                   "Get a new redeem code or approval from @SumitRaWhat.")
+            else:
+                self.send(chat_id, "🚫 Key status: No active key.\n"
+                                   "Redeem a code with /redeem <code> or get approval "
+                                   "from @SumitRaWhat.")
+            return
+
+        if text.startswith("/redeem") or text.startswith("/redeeme"):
+            parts = text.split()
+            if len(parts) != 2:
+                self.send(chat_id, "Format: /redeem <code>")
+                return
+            seconds = self.redeem_code(parts[1], sender_id)
+            if seconds:
+                self.send(chat_id,
+                          f"✅ Code redeemed! You can use this bot for "
+                          f"{format_duration(seconds)}. Send a message to start.")
+                if self.owner_id and sender_id != self.owner_id:
+                    name = " ".join(p for p in [sender.get("first_name"),
+                                                sender.get("last_name")] if p)
+                    uname = f" @{sender['username']}" if sender.get("username") else ""
+                    try:
+                        self.send(self.owner_id,
+                                  f"🎟️ Code redeemed by {name or 'Unknown'}{uname}\n"
+                                  f"User ID: {sender_id}\n"
+                                  f"Duration: {format_duration(seconds)}")
+                    except Exception:
+                        pass
+            else:
+                self.send(chat_id, "❌ Invalid or already used code.")
+            return
+
+        if not self.is_approved(sender_id):
+            expired = str(sender_id) in (self.state.data.get("approved") or {})
+            notify = self.note_pending(sender)
+            if expired:
+                self.send(chat_id, "Sorry, your approval has expired. "
+                                   "Please get permission/approval again from "
+                                   "@SumitRaWhat, then you will be able to "
+                                   "use this bot.")
+            else:
+                self.send(chat_id, "Sorry, you are not approved to use this "
+                                   "bot. Please get permission/approval from "
+                                   "@SumitRaWhat, then you will be able to "
+                                   "use this bot.")
+            if notify and self.owner_id:
+                name = " ".join(p for p in [sender.get("first_name"),
+                                            sender.get("last_name")] if p)
+                uname = f" @{sender['username']}" if sender.get("username") else ""
+                try:
+                    self.send(self.owner_id,
+                              f"🔔 New user started the bot\n"
+                              f"Name: {name or 'Unknown'}\n"
+                              f"Username: {uname.strip() or 'none'}\n"
+                              f"User ID: {sender_id}\n"
+                              f"To approve: /approve {sender_id} 1d")
+                except Exception:
+                    pass
+            return
+
+        if text.startswith("/start") or text.startswith("/help"):
+            self.send(chat_id,
+                      "I am HizruAi. Ask me anything in Hinglish or "
+                      "English. Use /new to start a fresh chat.")
+            return
+        if not text:
+            return
+        try:
+            self.api.call("sendChatAction",
+                          {"chat_id": chat_id, "action": "typing"}, timeout=10)
+        except Exception:
+            pass
+        reply = self.ai_reply(text, str(chat_id))
+        self.send(chat_id, reply or "The AI is not responding right now, please try again in a bit.")
+
+    def run_forever(self) -> None:
+        user_cmds = [
+            {"command": c, "description": d} for c, d in [
+                ("start", "Start HizruAi"), ("help", "Show help"),
+                ("mykey", "Check your key status and remaining time"),
+                ("redeem", "Redeem a code: /redeem <code>"),
+                ("new", "Start a fresh chat"),
+                ("ping", "Check bot ping and uptime"),
+                ("usage", "Check AI usage")]]
+        try:
+            self.api.call("setMyCommands", {"commands": user_cmds})
+            if self.owner_id:
+                admin = user_cmds + [
+                    {"command": c, "description": d} for c, d in [
+                        ("approve", "Approve user: /approve <id> <duration>"),
+                        ("unapprove", "Remove approval: /unapprove <id>"),
+                        ("gencode", "Generate redeem codes: /gencode <duration> [count]"),
+                        ("codes", "List redeem code status"),
+                        ("users", "List approved and pending users")]]
+                self.api.call("setMyCommands", {"commands": admin, "scope": {
+                    "type": "chat", "chat_id": self.owner_id}})
+        except Exception as exc:
+            print(f"setMyCommands failed: {exc}", file=sys.stderr)
+        me = self.api.call("getMe")
+        print(f"AI bot @{me.get('username')} started. Owner: {self.owner_id}")
+        while True:
+            try:
+                updates = self.api.call(
+                    "getUpdates",
+                    {"offset": self.state.offset, "timeout": 30,
+                     "allowed_updates": ["message"]},
+                    timeout=40)
+                for update in updates:
+                    self.state.offset = int(update["update_id"]) + 1
+                    if "message" in update:
+                        self.handle_message(update["message"])
+                    self.state.save()
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                print(f"Polling error: {exc}", file=sys.stderr)
+                time.sleep(5)
+
+
+def main() -> int:
+    settings_path = BASE_DIR / "runtime-settings.json"
+    if settings_path.exists():
+        try:
+            for key, value in json.loads(settings_path.read_text()).items():
+                if key in {"OWNER_TELEGRAM_ID", "AI_MODEL", "AI_BASE_URL"}:
+                    os.environ.setdefault(key, str(value))
+        except (OSError, json.JSONDecodeError):
+            pass
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    AIBot(TelegramAPI(token or None)).run_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
