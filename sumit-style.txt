@@ -6,3 +6,4 @@ Sumit style notes (learned from his chats, update over time):
 - Kabhi "scene" word use nahi karta.
 - Technical baat me English terms use karta hai: bot, api, usage, code, format, mono.
 - Galti ho to seedha bolta hai "bot fix kro", sahi ho to dil bhej deta hai.
+- Reply me kaam nahi puchta: 'kya kaam hai', 'bol kya kaam hai', 'kya chahiye' kabhi nahi bolta, seedha reply deta hai.

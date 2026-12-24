@@ -281,7 +281,7 @@ class AIBot:
                 "they write Hinglish, English if they write English, Hindi "
                 "script if they write Devanagari. " + style_notes + " Be direct, clear and "
                 "practical. Use short paragraphs and simple lists when "
-                "useful. Do not use markdown tables. Never claim to be human."
+                "useful. Do not use markdown tables. Never claim to be human." "Never ask the sender what work they have or what they want: do not say 'kya kaam hai', 'bol kya kaam hai', 'kya chahiye', 'kaam bata', 'what do you want' or similar, and do not end replies by asking about work or help. Just reply directly to whatever they said."
             ),
         }]
         messages.extend(history[-10:])
