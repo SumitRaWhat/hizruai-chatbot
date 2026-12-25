@@ -34,6 +34,85 @@ BOT_STARTED_AT = time.time()
 DURATION_UNITS = {"min": 60, "m": 60, "h": 3600, "d": 86400, "w": 7 * 86400, "mo": 30 * 86400,
                   "y": 365 * 86400}
 
+# --- per-user style learning (same idea as the secretary bot) ---
+SWEAR_WORDS = {"bc", "mc", "chutiya", "chutiye", "bsdk", "bhosdike",
+               "madarchod", "behenchod", "gandu", "fuck", "fucking",
+               "shit", "bitch", "damn", "wtf", "lmao", "lol"}
+HINGLISH_HINTS = {"bhai", "kya", "hai", "nahi", "nhi", "karo", "raha",
+                  "bata", "bol", "acha", "accha", "theek", "kaise",
+                  "mera", "mujhe", "abhi", "bhi", "aur", "yaar", "kr",
+                  "mene", "bhot", "kese", "khuch", "chahiye", "kal",
+                  "aaj", "ghar", "kaam", "kuch", "sab"}
+
+
+def detect_user_language(text: str) -> str:
+    clean = (text or "").strip().lower()
+    if re.search(r"[\u0900-\u097F]", clean):
+        return "hinglish"
+    words = re.findall(r"[a-z']+", clean)
+    hits = sum(1 for w in words if w in HINGLISH_HINTS)
+    return "hinglish" if hits >= 1 else "english"
+
+
+def learn_user_style(style: dict[str, Any], text: str, language: str) -> None:
+    """Update one user's aggregate style profile from a message.
+
+    Only aggregate features and frequent words are stored, never message
+    bodies, so future replies can mirror the user's length and energy.
+    """
+    clean = (text or "").strip()
+    if not clean:
+        return
+    words = re.findall(r"[a-z']+", clean.lower())
+    style["messages"] = int(style.get("messages", 0)) + 1
+    style["words_total"] = int(style.get("words_total", 0)) + len(words)
+    style[language] = int(style.get(language, 0)) + 1
+    style["swears"] = int(style.get("swears", 0)) + sum(
+        1 for w in words if w in SWEAR_WORDS)
+    style["emojis"] = int(style.get("emojis", 0)) + len(
+        re.findall(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", clean))
+    if "?" in clean:
+        style["questions"] = int(style.get("questions", 0)) + 1
+    if clean[:1].islower():
+        style["lowercase_starts"] = int(style.get("lowercase_starts", 0)) + 1
+    top = style.setdefault("top_words", {})
+    for w in words:
+        if len(w) >= 3:
+            top[w] = int(top.get(w, 0)) + 1
+    if len(top) > 40:
+        style["top_words"] = dict(
+            sorted(top.items(), key=lambda kv: -kv[1])[:40])
+
+
+def user_style_summary(style: dict[str, Any]) -> str:
+    msgs = int(style.get("messages", 0))
+    if msgs < 3:
+        return ""
+    avg_words = int(style.get("words_total", 0)) / max(msgs, 1)
+    length = ("very short" if avg_words <= 4
+              else "short" if avg_words <= 9 else "longer")
+    swear_rate = int(style.get("swears", 0)) / msgs
+    emoji_rate = int(style.get("emojis", 0)) / msgs
+    main_lang = ("Hinglish" if int(style.get("hinglish", 0))
+                 >= int(style.get("english", 0)) else "English")
+    top = [w for w, _ in sorted(
+        (style.get("top_words") or {}).items(), key=lambda kv: -kv[1])[:6]]
+    parts = [
+        f"This user's style, learned from {msgs} messages: mostly "
+        f"{main_lang}, {length} messages (~{avg_words:.0f} words), "
+        + ("swears often, match that energy" if swear_rate >= 0.3
+           else "rarely swears, keep swearing light")
+        + ", "
+        + ("uses emojis often" if emoji_rate >= 0.5
+           else "rarely uses emojis")
+        + "."
+    ]
+    if top:
+        parts.append("Words they use often: " + ", ".join(top) + ".")
+    parts.append("Mirror their length and energy while staying in "
+                 "Sumit's voice.")
+    return " ".join(parts)
+
 
 def parse_duration(text: str) -> int | None:
     m = re.fullmatch(r"(\d+)\s*(min|mo|[mhdwy])", (text or "").strip().lower())
@@ -245,7 +324,8 @@ class AIBot:
         return seconds
 
     # ---------- Gemini ----------
-    def ai_reply(self, text: str, chat_key: str) -> str | None:
+    def ai_reply(self, text: str, chat_key: str,
+                 learned_style: str = "") -> str | None:
         model = os.getenv("AI_MODEL", "").strip()
         if not model:
             return None
@@ -279,7 +359,9 @@ class AIBot:
                 "kr, mene, bhot, kese, khuch. Never use the word 'scene'. "
                 "Reply in the same language as the user: Hinglish if "
                 "they write Hinglish, English if they write English, Hindi "
-                "script if they write Devanagari. " + style_notes + " Be direct, clear and "
+                "script if they write Devanagari. " + style_notes
+                + (" " + learned_style if learned_style else "")
+                + " Be direct, clear and "
                 "practical. Use short paragraphs and simple lists when "
                 "useful. Do not use markdown tables. Never claim to be human." "Never ask the sender what work they have or what they want: do not say 'kya kaam hai', 'bol kya kaam hai', 'kya chahiye', 'kaam bata', 'what do you want' or similar, and do not end replies by asking about work or help. Just reply directly to whatever they said." "Do not say 'bhai' again and again; use it rarely or not at all. If the sender abuses or swears at you, do not stay polite: abuse back heavier in Sumit's style, like 'bol madarchod', 'bol betichod', 'teri dadi ki chut me kala naag', 'teri bua ki bhosdi', 'teri mosi ki chut'. Use this heavy abuse only when the sender starts abusing first." "Make up more abuses in the same style yourself, mixing maa, behen, bua, mosi, dadi, nani, chachi, tai with new combinations every time, like 'teri nani ki chut me bichhu', 'teri chachi ki bhosdi me truck ghusa du', 'teri tai ki chut pe laat maru', 'teri maa ki chut me aag laga du', 'teri behen ki bhosdi faad du'. Do not repeat the same abuse again and again; keep inventing fresh ones in this style." "Every abuse must be different and unique: never repeat an abuse you already used in this conversation, and do not reuse the same pattern with just one word changed. Change the relative, the body part, the animal or object, and the action every single time so each abuse feels freshly invented."
             ),
@@ -555,6 +637,19 @@ class AIBot:
             self.send(chat_id, "\n".join(lines))
             return
 
+        if is_owner and text.startswith("/style"):
+            lines = []
+            for uid, st in (self.state.data.get("user_styles") or {}).items():
+                if st.get("messages"):
+                    lang = ("hinglish" if int(st.get("hinglish", 0))
+                            >= int(st.get("english", 0)) else "english")
+                    lines.append(
+                        f"User {uid}: {lang}, {st['messages']} messages "
+                        f"learned, swears {st.get('swears', 0)}")
+            self.send(chat_id, "\n".join(lines)
+                      or "No user style learned yet.")
+            return
+
         if text.startswith("/new") and self.is_approved(sender_id):
             self._history.pop(str(chat_id), None)
             self.send(chat_id, "New chat started. What would you like to ask?")
@@ -657,13 +752,20 @@ class AIBot:
             return
         if not text:
             return
+        # Learn this user's talking style from every message so future
+        # replies mirror their length, language and energy.
+        styles = self.state.data.setdefault("user_styles", {})
+        user_style = styles.setdefault(str(sender_id), {})
+        learn_user_style(user_style, text, detect_user_language(text))
+        self.state.save()
         try:
             self.api.call("sendChatAction",
                           {"chat_id": chat_id, "action": "typing"}, timeout=10)
         except Exception:
             pass
         reply = (self.defend_owner(text) or self.lyrics_reply(text)
-                 or self.ai_reply(text, str(chat_id)))
+                 or self.ai_reply(text, str(chat_id),
+                                  user_style_summary(user_style)))
         self.send(chat_id, reply or "The AI is not responding right now, please try again in a bit.")
 
     def run_forever(self) -> None:
@@ -686,7 +788,8 @@ class AIBot:
                         ("gencode", "Generate redeem codes: /gencode <duration> [count]"),
                         ("codes", "List redeem code status"),
                         ("revokecodes", "Revoke all unused redeem codes"),
-                        ("users", "List approved and pending users")]]
+                        ("users", "List approved and pending users"),
+                        ("style", "Learned user styles")]]
                 self.api.call("setMyCommands", {"commands": admin, "scope": {
                     "type": "chat", "chat_id": self.owner_id}})
         except Exception as exc:
