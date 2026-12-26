@@ -18,8 +18,10 @@ Configuration comes from environment variables:
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
+import random
 import re
 import hashlib
 import secrets
@@ -248,6 +250,11 @@ class AIBot:
         owner_env = os.getenv("OWNER_TELEGRAM_ID", "").strip()
         self.owner_id = int(owner_env) if owner_env.isdigit() else None
         self._history: dict[str, list[dict[str, str]]] = {}
+        # Sticker packs to reply from (set names, comma separated).
+        self.sticker_packs = [p.strip() for p in re.split(
+            r"[,\s]+", os.getenv("STICKER_PACKS", "")) if p.strip()]
+        self._sticker_pack_failed_at: dict[str, float] = {}
+        self._last_sticker: dict[int, str] = {}
 
     # ---------- approval ----------
     def is_approved(self, user_id: int | None) -> bool:
@@ -562,6 +569,388 @@ class AIBot:
                 return head + "\n\n" + lyrics
         return f"'{query}' ke lyrics nahi mile bhai. Sahi gana ka naam likh ke bhej."
 
+    # ---------- sticker replies ----------
+    def _sticker_pack(self, name: str) -> list[dict[str, Any]]:
+        """Fetch and cache a sticker pack's file_ids by set name.
+
+        file_ids are per-bot, so packs are fetched through this bot's
+        own API instead of reusing another bot's cached ids.
+        """
+        name = name.strip().rstrip("/").split("/")[-1]
+        if not name:
+            return []
+        cache = self.state.data.setdefault("sticker_packs", {})
+        if cache.get(name):
+            return cache[name]
+        # Optional seed file with pre-fetched packs (keeps file_ids in
+        # sync with sticker_moods.json, whose keys are file_ids).
+        seed_path = BASE_DIR / "sticker_packs_seed.json"
+        if seed_path.exists():
+            try:
+                seed = json.loads(seed_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                seed = {}
+            if seed.get(name):
+                cache[name] = seed[name]
+                self.state.save()
+                return cache[name]
+        failed_at = self._sticker_pack_failed_at.get(name, 0)
+        if time.time() - failed_at < 600:
+            return []
+        try:
+            result = self.api.call("getStickerSet", {"name": name},
+                                   timeout=20)
+            stickers = [
+                {"file_id": st["file_id"], "emoji": st.get("emoji")}
+                for st in result.get("stickers", []) if st.get("file_id")
+            ]
+        except Exception as exc:
+            print(f"Sticker pack {name} fetch failed: {exc}",
+                  file=sys.stderr)
+            self._sticker_pack_failed_at[name] = time.time()
+            return []
+        if stickers:
+            cache[name] = stickers
+            self.state.save()
+        return stickers
+
+
+    # Learned sticker pool: packs/GIFs people send the bot are saved
+    # for future replies, in a runtime data file (never committed).
+    LEARNED_POOL_CAP = 2000
+
+    def _learned_pool(self) -> dict[str, Any]:
+        pool = getattr(self, "_learned_pool_cache", None)
+        if pool is None:
+            pool = {"packs": {}, "gifs": []}
+            path = BASE_DIR / "sticker_pool.json"
+            if path.exists():
+                try:
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        pool["packs"] = loaded.get("packs") or {}
+                        pool["gifs"] = loaded.get("gifs") or []
+                except (OSError, json.JSONDecodeError):
+                    pass
+            self._learned_pool_cache = pool
+        return pool
+
+    def _save_learned_pool(self) -> None:
+        path = BASE_DIR / "sticker_pool.json"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._learned_pool(),
+                                  ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+
+    def _learned_total(self, pool: dict[str, Any]) -> int:
+        return (sum(len(r.get("stickers") or [])
+                    for r in pool["packs"].values())
+                + len(pool["gifs"]))
+
+    def learn_sticker(self, incoming: dict[str, Any]) -> None:
+        """Save a newly seen sticker pack / GIF for future replies.
+
+        Only called after the approval gates, so unapproved users and
+        groups cannot poison the pool. Configured packs are never
+        evicted; learned packs are capped and oldest go first.
+        """
+        pool = self._learned_pool()
+        changed = False
+        if incoming.get("is_gif") and not incoming.get("set_name"):
+            file_id = incoming.get("file_id")
+            unique = incoming.get("file_unique_id")
+            if file_id and not any(
+                    g.get("file_id") == file_id
+                    or (unique and g.get("file_unique_id") == unique)
+                    for g in pool["gifs"]):
+                pool["gifs"].append({
+                    "file_id": file_id,
+                    "file_unique_id": unique,
+                    "added_at": int(time.time()),
+                })
+                changed = True
+        set_name = incoming.get("set_name")
+        if set_name and set_name not in self.sticker_packs \
+                and set_name not in pool["packs"]:
+            stickers = []
+            try:
+                result = self.api.call("getStickerSet",
+                                       {"name": set_name}, timeout=20)
+                seen_unique = {
+                    st.get("file_unique_id")
+                    for r in pool["packs"].values()
+                    for st in (r.get("stickers") or [])}
+                for st in result.get("stickers", []):
+                    if not st.get("file_id"):
+                        continue
+                    if st.get("file_unique_id") in seen_unique:
+                        continue
+                    seen_unique.add(st.get("file_unique_id"))
+                    stickers.append({
+                        "file_id": st["file_id"],
+                        "file_unique_id": st.get("file_unique_id"),
+                        "emoji": st.get("emoji"),
+                        "set_name": set_name,
+                    })
+            except Exception as exc:
+                print(f"Learning sticker pack {set_name} failed: {exc}",
+                      file=sys.stderr)
+            if stickers:
+                pool["packs"][set_name] = {
+                    "learned_at": int(time.time()),
+                    "stickers": stickers,
+                }
+                changed = True
+                print(f"Learned sticker pack {set_name} "
+                      f"({len(stickers)} stickers).")
+        if not changed:
+            return
+        # Cap the learned pool; oldest learned packs are dropped first.
+        while self._learned_total(pool) > self.LEARNED_POOL_CAP \
+                and len(pool["packs"]) > 1:
+            oldest = min(pool["packs"],
+                         key=lambda n: pool["packs"][n].get("learned_at", 0))
+            pool["packs"].pop(oldest, None)
+        while self._learned_total(pool) > self.LEARNED_POOL_CAP \
+                and pool["gifs"]:
+            pool["gifs"].pop(0)
+        self._save_learned_pool()
+
+    def _download_telegram_file(self, file_id: str) -> bytes | None:
+        """Download a Telegram file through this bot's API access."""
+        try:
+            info = self.api.call("getFile", {"file_id": file_id}, timeout=20)
+            file_path = info.get("file_path")
+            if not file_path:
+                return None
+            # _url() ends with /bot<access>/<method>; the file endpoint
+            # is /file/bot<access>/<file_path> with the same access.
+            bot_part = self.api._url("getFile").rsplit("/", 1)[0]
+            url = bot_part.replace("/bot", "/file/bot", 1) + "/" + file_path
+            request = urllib.request.Request(url, method="GET")
+
+            class NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, *args, **kwargs):
+                    raise RuntimeError("redirect refused")
+
+            opener = urllib.request.build_opener(NoRedirect())
+            with opener.open(request, timeout=25) as response:
+                data = response.read(2_000_000)
+            return data or None
+        except Exception as exc:
+            print(f"Telegram file download failed: {exc}", file=sys.stderr)
+            return None
+
+    def _classify_sticker_mood(self, incoming: dict[str, Any]) -> str | None:
+        """Read an incoming sticker/GIF mood with AI vision.
+
+        Returns a single emoji describing the mood/content, or None.
+        Results are cached by file_unique_id (state plus an optional
+        sticker_mood_cache.json seed file), so a sticker seen before
+        costs no AI quota. Animated/video stickers and GIFs are
+        classified from their thumbnail when available.
+        """
+        unique = incoming.get("file_unique_id")
+        cache = self.state.data.setdefault("sticker_moods", {})
+        if unique and unique in cache:
+            return cache[unique] or None
+        if unique:
+            seed_path = BASE_DIR / "sticker_mood_cache.json"
+            if seed_path.exists():
+                try:
+                    seed = json.loads(seed_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    seed = {}
+                if unique in seed:
+                    cache[unique] = seed[unique]
+                    self.state.save()
+                    return seed[unique] or None
+        file_id = incoming.get("thumbnail_file_id") or incoming.get("file_id")
+        if not file_id:
+            return None
+        data = self._download_telegram_file(str(file_id))
+        if not data:
+            return None
+        # Static stickers are webp, thumbnails jpg; skip video containers.
+        if data[4:8] == b"ftyp" or data[:4] == b"\x1aE\xdf\xa3":
+            return None
+        mime = "image/webp" if data[:4] == b"RIFF" else "image/jpeg"
+        model = os.getenv("AI_MODEL", "").strip()
+        if not model:
+            return None
+        base_url = os.getenv(
+            "AI_BASE_URL",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+        ).rstrip("/")
+        payload = {
+            "model": model,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": (
+                        "Look at this sticker/GIF image, including any text "
+                        "written in it. Reply with ONLY one emoji that best "
+                        "matches its mood and meaning, nothing else.")},
+                    {"type": "image_url", "image_url": {
+                        "url": f"data:{mime};base64,"
+                               + base64.b64encode(data).decode()}},
+                ],
+            }],
+            "temperature": 0.2,
+            "max_tokens": 10,
+        }
+        request = urllib.request.Request(
+            f"{base_url}/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            api_key = os.getenv("AI_API_KEY", "").strip()
+            if api_key:
+                request.add_header("Authorization", f"Bearer {api_key}")
+
+            class NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, *args, **kwargs):
+                    raise RuntimeError("redirect refused")
+
+            opener = urllib.request.build_opener(NoRedirect())
+            with opener.open(request, timeout=30) as response:
+                result = json.loads(response.read().decode("utf-8"))
+            record_ai_usage("ai-bot", result.get("usage"))
+            reply = result["choices"][0]["message"]["content"].strip()
+            emoji_match = re.search(
+                r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", reply)
+            mood = emoji_match.group(0) if emoji_match else None
+        except Exception as exc:
+            record_ai_usage("ai-bot", error=str(exc))
+            print(f"Sticker mood classification failed: {exc}",
+                  file=sys.stderr)
+            mood = None
+        if unique:
+            cache[unique] = mood or ""
+            if len(cache) > 500:
+                for old_key in list(cache)[:100]:
+                    cache.pop(old_key, None)
+            self.state.save()
+        return mood
+
+    def _pick_sticker(self, incoming: dict[str, Any],
+                      chat_id: int) -> str | None:
+        pools = []
+        for pack in self.sticker_packs:
+            stickers = self._sticker_pack(pack)
+            if stickers:
+                pools.append(stickers)
+        for record in self._learned_pool()["packs"].values():
+            stickers = record.get("stickers") or []
+            if stickers:
+                pools.append(stickers)
+        if not pools and incoming.get("set_name"):
+            stickers = self._sticker_pack(str(incoming["set_name"]))
+            if stickers:
+                pools.append(stickers)
+        if not pools:
+            return incoming.get("file_id")
+        # Merge packs and dedupe so near-identical packs do not
+        # double-weight the same stickers.
+        merged: dict[str, dict[str, Any]] = {}
+        for stickers in pools:
+            for st in stickers:
+                merged.setdefault(st["file_id"], st)
+        pool = list(merged.values())
+        last = (self._last_sticker.get(chat_id)
+                or (self.state.data.get("last_sticker") or {}).get(
+                    str(chat_id)))
+        mood = self._classify_sticker_mood(incoming)
+        wanted = mood or incoming.get("emoji")
+        if mood:
+            print(f"Sticker mood detected: {mood}")
+        # Pre-scanned moods for the reply pool (file_id -> "emoji words").
+        moods = {}
+        moods_path = BASE_DIR / "sticker_moods.json"
+        if moods_path.exists():
+            try:
+                moods = json.loads(moods_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                moods = {}
+        same_emoji = [st for st in pool
+                      if wanted and (
+                          (moods.get(st["file_id"]) or "").startswith(wanted)
+                          or st.get("emoji") == wanted)
+                      and st["file_id"] != incoming.get("file_id")
+                      and st["file_id"] != last]
+        others = [st for st in pool
+                  if st["file_id"] != incoming.get("file_id")
+                  and st["file_id"] != last]
+        choices = same_emoji or others or pool
+        return random.choice(choices)["file_id"]
+
+    def _remember_sticker(self, chat_id: int, file_id: str) -> None:
+        self._last_sticker[chat_id] = file_id
+        self.state.data.setdefault("last_sticker", {})[str(chat_id)] = file_id
+        self.state.save()
+
+    def send_sticker_reply(self, chat_id: int,
+                           message: dict[str, Any],
+                           incoming: dict[str, Any]) -> None:
+        """Answer a sticker/GIF with a sticker, tagged to it.
+
+        Mood classification is cached, so repeat stickers cost no
+        AI quota; only a never-seen sticker may use one vision call.
+        """
+        try:
+            self.api.call("sendChatAction",
+                          {"chat_id": chat_id, "action": "choose_sticker"},
+                          timeout=10)
+            time.sleep(random.uniform(0.8, 1.8))
+        except Exception:
+            pass
+        # A GIF sometimes gets a saved GIF back; otherwise a sticker,
+        # mood-matched like the secretary bot.
+        gifs = self._learned_pool()["gifs"]
+        if incoming.get("is_gif") and gifs and random.random() < 0.5:
+            gif = random.choice(gifs)
+            if gif.get("file_id") != incoming.get("file_id"):
+                payload = {"chat_id": chat_id,
+                           "animation": gif["file_id"]}
+                if message.get("message_id"):
+                    payload["reply_to_message_id"] = message["message_id"]
+                    payload["allow_sending_without_reply"] = True
+                try:
+                    self.api.call("sendAnimation", payload)
+                    return
+                except Exception:
+                    pass
+        file_id = self._pick_sticker(incoming, chat_id)
+        candidates = [file_id]
+        if incoming.get("file_id") and incoming["file_id"] != file_id:
+            candidates.append(incoming["file_id"])
+        for candidate in candidates:
+            if not candidate:
+                continue
+            payload: dict[str, Any] = {"chat_id": chat_id,
+                                       "sticker": candidate}
+            if message.get("message_id"):
+                payload["reply_to_message_id"] = message["message_id"]
+                payload["allow_sending_without_reply"] = True
+            try:
+                self.api.call("sendSticker", payload)
+                self._remember_sticker(chat_id, candidate)
+                return
+            except Exception:
+                if "reply_to_message_id" in payload:
+                    payload.pop("reply_to_message_id", None)
+                    payload.pop("allow_sending_without_reply", None)
+                    try:
+                        self.api.call("sendSticker", payload)
+                        self._remember_sticker(chat_id, candidate)
+                        return
+                    except Exception:
+                        pass
+        # Last fallback: a short text reply in the bot's usual style.
+        self.send(chat_id, "ha lode")
+
     # ---------- handlers ----------
     def send(self, chat_id: int, text: str,
              parse_mode: str | None = None,
@@ -594,7 +983,31 @@ class AIBot:
         chat_id = (message.get("chat") or {}).get("id")
         sender = message.get("from") or {}
         sender_id = sender.get("id")
-        text = (message.get("text") or "").strip()
+        # A captioned sticker/GIF is treated as a text message.
+        text = (message.get("text") or message.get("caption") or "").strip()
+        sticker = message.get("sticker") or {}
+        animation = message.get("animation") or {}
+        incoming_sticker: dict[str, Any] | None = None
+        if sticker.get("file_id"):
+            thumb = sticker.get("thumbnail") or sticker.get("thumb") or {}
+            incoming_sticker = {
+                "file_id": sticker["file_id"],
+                "file_unique_id": sticker.get("file_unique_id"),
+                "set_name": sticker.get("set_name"),
+                "emoji": sticker.get("emoji"),
+                "is_gif": False,
+                "thumbnail_file_id": thumb.get("file_id"),
+            }
+        elif animation.get("file_id"):
+            thumb = animation.get("thumbnail") or animation.get("thumb") or {}
+            incoming_sticker = {
+                "file_id": animation["file_id"],
+                "file_unique_id": animation.get("file_unique_id"),
+                "set_name": None,
+                "emoji": None,
+                "is_gif": True,
+                "thumbnail_file_id": thumb.get("file_id"),
+            }
         if chat_id is None or sender_id is None:
             return
         is_owner = self.owner_id is not None and sender_id == self.owner_id
@@ -831,6 +1244,31 @@ class AIBot:
             self.send(chat_id, "\n".join(lines))
             return
 
+        if is_owner and cmd == "/stickers":
+            pool = self._learned_pool()
+            configured = sum(len(self._sticker_pack(pack))
+                             for pack in self.sticker_packs)
+            learned_stickers = sum(
+                len(r.get("stickers") or [])
+                for r in pool["packs"].values())
+            lines = [
+                "🎨 Sticker pool",
+                f"Configured packs: {len(self.sticker_packs)} "
+                f"({configured} stickers)",
+                f"Learned packs: {len(pool['packs'])} "
+                f"({learned_stickers} stickers)",
+                f"Saved GIFs: {len(pool['gifs'])}",
+                f"Total: {configured + learned_stickers + len(pool['gifs'])}",
+                f"Learned pool cap: {self.LEARNED_POOL_CAP}",
+            ]
+            if pool["packs"]:
+                lines.append("\nLearned packs:")
+                for name, record in pool["packs"].items():
+                    lines.append(
+                        f"- {name} ({len(record.get('stickers') or [])})")
+            self.send(chat_id, "\n".join(lines))
+            return
+
         if is_owner and cmd == "/style":
             lines = []
             for uid, st in (self.state.data.get("user_styles") or {}).items():
@@ -953,11 +1391,20 @@ class AIBot:
                 help_text += (
                     "\nAdmin: /approve <id> <duration>, /unapprove <id>, "
                     "/users, /gencode <duration> [count], /codes, "
-                    "/revokecodes, /style, /groups, "
+                    "/revokecodes, /style, /stickers, /groups, "
                     "/approvegroup [chat_id], /unapprovegroup [chat_id].")
             self.send(chat_id, help_text)
             return
+        if incoming_sticker:
+            # Approved user/group only (gates above): save any new
+            # pack/GIF for future replies.
+            self.learn_sticker(incoming_sticker)
         if not text:
+            # Sticker/GIF with no caption: answer with a sticker.
+            # Access was already checked above, so unapproved users
+            # and unapproved groups never reach this point.
+            if incoming_sticker:
+                self.send_sticker_reply(chat_id, message, incoming_sticker)
             return
         # Learn this user's talking style from every message so future
         # replies mirror their length, language and energy.
@@ -999,6 +1446,7 @@ class AIBot:
                         ("groups", "List approved and pending groups"),
                         ("approvegroup", "Approve a group: /approvegroup [chat_id]"),
                         ("unapprovegroup", "Remove group approval: /unapprovegroup [chat_id]"),
+                        ("stickers", "Sticker pool stats"),
                         ("style", "Learned user styles")]]
                 self.api.call("setMyCommands", {"commands": admin, "scope": {
                     "type": "chat", "chat_id": self.owner_id}})
@@ -1032,7 +1480,8 @@ def main() -> int:
     if settings_path.exists():
         try:
             for key, value in json.loads(settings_path.read_text()).items():
-                if key in {"OWNER_TELEGRAM_ID", "AI_MODEL", "AI_BASE_URL"}:
+                if key in {"OWNER_TELEGRAM_ID", "AI_MODEL", "AI_BASE_URL",
+                           "STICKER_PACKS"}:
                     os.environ.setdefault(key, str(value))
         except (OSError, json.JSONDecodeError):
             pass

@@ -8,6 +8,8 @@ usage tracking, and a personality that talks like its owner.
 - Approval-gated access: only the owner and approved users can chat
 - Group approval: the bot stays silent in a group until the owner approves that group; then every member can use it there
 - Replies are tagged to the message being answered, so group chats stay readable
+- Sticker/GIF replies: a sticker or GIF gets a mood-matched sticker back (mood is read once and cached, so repeat stickers cost no AI quota), tagged to the original message
+- Learns sticker packs: new packs and GIFs sent by approved users or in approved groups are saved for future replies (capped pool, `/stickers` shows stats)
 - Timed approvals: minutes, hours, days, weeks, months, or years
 - Redeem codes: generate single-use codes and let users activate access
 - `/mykey` for users to check their remaining access time
@@ -37,6 +39,7 @@ usage tracking, and a personality that talks like its owner.
 - `/groups` - List approved and pending groups
 - `/approvegroup [chat_id]` - Approve a group (no id = current group)
 - `/unapprovegroup [chat_id]` - Remove a group's approval
+- `/stickers` - Sticker pool stats
 
 ## Setup
 
@@ -44,6 +47,8 @@ usage tracking, and a personality that talks like its owner.
 2. Provide the bot token and AI API key through environment variables or a
    secure secret store. Never commit secrets to this repository.
 3. Set `OWNER_TELEGRAM_ID` to the owner's Telegram user ID.
+   Optionally set `STICKER_PACKS` to a comma-separated list of sticker
+   pack names to reply from; packs people send are learned automatically.
 4. Run `python3 bot.py`.
 
 ## Hosting
