@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """HizruAi - a private Telegram AI chatbot by Sumit Rawat.
 
-Only the owner and users the owner approves for a limited time can use it.
+Only the owner and users the owner approves for a limited time can use it
+in private chats. In groups the group itself must be approved by the
+owner first; inside an approved group every member can use the bot.
 Owner commands:
   /approve <user_id> <duration>   duration like 1h, 1d, 1w, 1m, 1y
   /revoke <user_id>
   /users                          approved + pending users
+  /groups                         approved + pending groups
+  /approvegroup <chat_id>         approve a group (no id = this group)
+  /unapprovegroup <chat_id>       remove a group's approval
   /ping
 
 Configuration comes from environment variables:
@@ -179,7 +184,9 @@ def record_ai_usage(source: str, usage: dict | None = None,
 class State:
     def __init__(self, path: Path = STATE_PATH) -> None:
         self.path = path
-        self.data: dict[str, Any] = {"offset": 0, "approved": {}, "pending": {}}
+        self.data: dict[str, Any] = {"offset": 0, "approved": {}, "pending": {},
+                                     "approved_groups": {},
+                                     "pending_groups": {}}
         if path.exists():
             try:
                 loaded = json.loads(path.read_text(encoding="utf-8"))
@@ -291,6 +298,90 @@ class AIBot:
         self.state.save()
         return notify
 
+    # ---------- group approval ----------
+    def is_group_approved(self, chat_id: int | None) -> bool:
+        if chat_id is None:
+            return False
+        return str(chat_id) in (self.state.data.get("approved_groups") or {})
+
+    def approve_group(self, chat_id: int, title: str = "") -> None:
+        groups = self.state.data.setdefault("approved_groups", {})
+        old = groups.get(str(chat_id)) or {}
+        groups[str(chat_id)] = {
+            "title": title or old.get("title") or "",
+            "approved_at": int(time.time()),
+        }
+        (self.state.data.get("pending_groups") or {}).pop(str(chat_id), None)
+        self.state.save()
+
+    def unapprove_group(self, chat_id: int) -> bool:
+        existed = (self.state.data.get("approved_groups") or {}).pop(
+            str(chat_id), None)
+        self.state.save()
+        return existed is not None
+
+    def note_pending_group(self, chat: dict[str, Any],
+                           actor: dict[str, Any] | None = None) -> bool:
+        """Record a pending group. Returns True if owner should be notified."""
+        chat_id = chat.get("id")
+        if chat_id is None or self.is_group_approved(chat_id):
+            return False
+        pending = self.state.data.setdefault("pending_groups", {})
+        first_time = str(chat_id) not in pending
+        record = pending.get(str(chat_id)) or {}
+        record.update({
+            "title": chat.get("title") or record.get("title") or "",
+            "last_seen_at": int(time.time()),
+        })
+        if actor:
+            record["seen_via"] = " ".join(
+                p for p in [actor.get("first_name"),
+                            actor.get("last_name")] if p)
+            if actor.get("username"):
+                record["seen_via"] += f" (@{actor['username']})"
+            record["seen_via_id"] = actor.get("id")
+        pending[str(chat_id)] = record
+        self.state.save()
+        return first_time
+
+    def notify_owner_new_group(self, chat: dict[str, Any],
+                               actor: dict[str, Any] | None = None) -> None:
+        if not self.owner_id:
+            return
+        title = chat.get("title") or "Unknown group"
+        lines = ["🔔 HizruAi was added to a new group",
+                 f"Group: {title}",
+                 f"Group ID: {chat.get('id')}"]
+        if actor:
+            name = " ".join(p for p in [actor.get("first_name"),
+                                        actor.get("last_name")] if p)
+            uname = f" @{actor['username']}" if actor.get("username") else ""
+            lines.append(f"Added/seen via: {name or 'Unknown'}{uname} "
+                         f"(id: {actor.get('id')})")
+        lines.append("The bot will stay silent there until you approve it.")
+        lines.append(f"To approve: /approvegroup {chat.get('id')}")
+        try:
+            self.send(self.owner_id, "\n".join(lines))
+        except Exception:
+            pass
+
+    def handle_my_chat_member(self, update: dict[str, Any]) -> None:
+        """Bot added to / removed from a group."""
+        chat = update.get("chat") or {}
+        if chat.get("type") not in ("group", "supergroup"):
+            return
+        chat_id = chat.get("id")
+        if chat_id is None:
+            return
+        new_status = (update.get("new_chat_member") or {}).get("status")
+        actor = update.get("from") or None
+        if new_status in ("member", "administrator"):
+            if self.note_pending_group(chat, actor):
+                self.notify_owner_new_group(chat, actor)
+        elif new_status in ("left", "kicked"):
+            pending = self.state.data.get("pending_groups") or {}
+            if pending.pop(str(chat_id), None) is not None:
+                self.state.save()
 
     # ---------- redeem codes ----------
     @staticmethod
@@ -473,12 +564,31 @@ class AIBot:
 
     # ---------- handlers ----------
     def send(self, chat_id: int, text: str,
-             parse_mode: str | None = None) -> None:
+             parse_mode: str | None = None,
+             reply_to: int | None = None) -> None:
+        # Tag the message being answered so the reply shows quoted
+        # under it (important in busy groups). Only the first chunk
+        # carries the tag; if the original was deleted and Telegram
+        # rejects the reply, resend that chunk without the tag.
+        if reply_to is None:
+            current = getattr(self, "_reply_context", None)
+            if current and current[0] == chat_id:
+                reply_to = current[1]
         for i in range(0, len(text), 3900):
             payload = {"chat_id": chat_id, "text": text[i:i + 3900]}
             if parse_mode:
                 payload["parse_mode"] = parse_mode
-            self.api.call("sendMessage", payload)
+            if reply_to and i == 0:
+                payload["reply_to_message_id"] = reply_to
+                payload["allow_sending_without_reply"] = True
+            try:
+                self.api.call("sendMessage", payload)
+            except Exception:
+                if "reply_to_message_id" not in payload:
+                    raise
+                payload.pop("reply_to_message_id", None)
+                payload.pop("allow_sending_without_reply", None)
+                self.api.call("sendMessage", payload)
 
     def handle_message(self, message: dict[str, Any]) -> None:
         chat_id = (message.get("chat") or {}).get("id")
@@ -488,8 +598,93 @@ class AIBot:
         if chat_id is None or sender_id is None:
             return
         is_owner = self.owner_id is not None and sender_id == self.owner_id
+        self._reply_context = (chat_id, message.get("message_id"))
+        chat = message.get("chat") or {}
+        is_group = chat.get("type") in ("group", "supergroup")
+        group_approved = is_group and self.is_group_approved(chat_id)
+        # First token, without any @BotName suffix Telegram adds in groups.
+        cmd = text.split()[0].split("@")[0].lower() if text else ""
+        # Inside an approved group every member can use the bot; in
+        # private chats the per-user approval decides as before.
+        has_access = group_approved or self.is_approved(sender_id)
 
-        if text.startswith("/ping") and self.is_approved(sender_id):
+        # Owner group commands work everywhere, even in a group that is
+        # not approved yet (that is how the owner approves it in place).
+        if is_owner and cmd == "/groups":
+            lines = ["Approved groups:"]
+            approved_g = self.state.data.get("approved_groups") or {}
+            if approved_g:
+                for gid, r in approved_g.items():
+                    lines.append(f"- {r.get('title') or 'Unknown group'} "
+                                 f"(id: {gid})")
+            else:
+                lines.append("- none")
+            lines.append("\nPending groups (waiting for approval):")
+            pending_g = self.state.data.get("pending_groups") or {}
+            if pending_g:
+                for gid, r in pending_g.items():
+                    lines.append(f"- {r.get('title') or 'Unknown group'} "
+                                 f"(id: {gid})")
+                    lines.append(f"  Approve: /approvegroup {gid}")
+            else:
+                lines.append("- none")
+            self.send(chat_id, "\n".join(lines))
+            return
+
+        if is_owner and cmd in ("/approvegroup", "/unapprovegroup"):
+            parts = text.split()
+            target = None
+            if len(parts) >= 2:
+                try:
+                    target = int(parts[1])
+                except ValueError:
+                    target = None
+            elif is_group:
+                target = chat_id
+            if target is None:
+                self.send(chat_id, f"Format: {cmd} <chat_id>"
+                                   + ("" if is_group else
+                                      " (or run it inside the group)"))
+                return
+            if cmd == "/approvegroup":
+                title = chat.get("title") if target == chat_id else ""
+                if not title:
+                    known = (self.state.data.get("pending_groups") or {}).get(
+                        str(target)) or {}
+                    title = known.get("title") or ""
+                self.approve_group(target, title or "")
+                self.send(chat_id, f"✅ Group approved: "
+                                   f"{title or target} (id: {target}). "
+                                   "Everyone in that group can now use "
+                                   "HizruAi.")
+                if target != chat_id:
+                    try:
+                        self.send(target, "✅ This group has been approved "
+                                          "by the admin. Everyone here can "
+                                          "now use HizruAi.")
+                    except Exception:
+                        pass
+            else:
+                done = self.unapprove_group(target)
+                self.send(chat_id,
+                          f"{'🚫 Group approval removed' if done else 'This group was not approved'}: {target}")
+                if done and target != chat_id:
+                    try:
+                        self.send(target, "🚫 This group's approval has "
+                                          "been removed by the admin. "
+                                          "HizruAi will stay silent here.")
+                    except Exception:
+                        pass
+            return
+
+        # Unapproved group: stay completely silent there (no refusal
+        # spam), just tell the owner once so they can approve it.
+        if is_group and not group_approved:
+            if self.note_pending_group(chat, sender):
+                self.notify_owner_new_group(chat, sender)
+            return
+
+        if cmd == "/ping" and has_access:
             started = time.time()
             try:
                 self.api.call("getMe", timeout=15)
@@ -502,7 +697,7 @@ class AIBot:
             return
 
 
-        if text.startswith("/usage") and self.is_approved(sender_id):
+        if cmd == "/usage" and has_access:
             from datetime import datetime
             from zoneinfo import ZoneInfo
             day = datetime.now(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d")
@@ -532,7 +727,7 @@ class AIBot:
                       "(approx 1:30 PM IST).")
             return
 
-        if is_owner and text.startswith("/approve"):
+        if is_owner and cmd == "/approve":
             parts = text.split()
             if len(parts) != 3 or not parts[1].isdigit() or not parse_duration(parts[2]):
                 self.send(chat_id, "Format: /approve <user_id> <duration>\n"
@@ -549,8 +744,7 @@ class AIBot:
                 pass
             return
 
-        if is_owner and (text == "/revoke" or text.startswith("/revoke ")
-                         or text.startswith("/unapprove")):
+        if is_owner and cmd in ("/revoke", "/unapprove"):
             parts = text.split()
             if len(parts) != 2 or not parts[1].isdigit():
                 self.send(chat_id, "Format: /unapprove <user_id>")
@@ -568,7 +762,7 @@ class AIBot:
             return
 
 
-        if is_owner and text.startswith("/gencode"):
+        if is_owner and cmd == "/gencode":
             parts = text.split()
             if len(parts) < 2 or not parse_duration(parts[1]):
                 self.send(chat_id, "Format: /gencode <duration> [count]\n"
@@ -586,7 +780,7 @@ class AIBot:
                       parse_mode="Markdown")
             return
 
-        if is_owner and text.startswith("/revokecodes"):
+        if is_owner and cmd == "/revokecodes":
             codes = self.state.data.get("redeem_codes") or {}
             count = 0
             for record in codes.values():
@@ -599,7 +793,7 @@ class AIBot:
                                "They can no longer be redeemed.")
             return
 
-        if is_owner and text.startswith("/codes"):
+        if is_owner and cmd == "/codes":
             codes = self.state.data.get("redeem_codes") or {}
             unused = [r for r in codes.values() if not r.get("used_by") and not r.get("revoked")]
             used = [r for r in codes.values() if r.get("used_by")]
@@ -615,7 +809,7 @@ class AIBot:
             self.send(chat_id, "\n".join(lines), parse_mode="Markdown")
             return
 
-        if is_owner and text.startswith("/users"):
+        if is_owner and cmd == "/users":
             now = int(time.time())
             lines = ["Approved users:"]
             approved = self.state.data.get("approved") or {}
@@ -637,7 +831,7 @@ class AIBot:
             self.send(chat_id, "\n".join(lines))
             return
 
-        if is_owner and text.startswith("/style"):
+        if is_owner and cmd == "/style":
             lines = []
             for uid, st in (self.state.data.get("user_styles") or {}).items():
                 if st.get("messages"):
@@ -650,14 +844,14 @@ class AIBot:
                       or "No user style learned yet.")
             return
 
-        if text.startswith("/new") and self.is_approved(sender_id):
+        if cmd == "/new" and has_access:
             self._history.pop(str(chat_id), None)
             self.send(chat_id, "New chat started. What would you like to ask?")
             return
 
 
 
-        if text.startswith("/mykey"):
+        if cmd == "/mykey":
             if sender_id == self.owner_id:
                 self.send(chat_id, "👑 You are the admin. Permanent access, no key needed.")
                 return
@@ -677,13 +871,16 @@ class AIBot:
             elif record:
                 self.send(chat_id, "⏰ Key status: Expired.\n"
                                    "Get a new redeem code or approval from @SumitRaWhat.")
+            elif group_approved:
+                self.send(chat_id, "✅ No personal key, but this group is "
+                                   "approved, so you can use HizruAi here.")
             else:
                 self.send(chat_id, "🚫 Key status: No active key.\n"
                                    "Redeem a code with /redeem <code> or get approval "
                                    "from @SumitRaWhat.")
             return
 
-        if text.startswith("/redeem") or text.startswith("/redeeme"):
+        if cmd in ("/redeem", "/redeeme"):
             parts = text.split()
             if len(parts) != 2:
                 self.send(chat_id, "Format: /redeem <code>")
@@ -717,7 +914,7 @@ class AIBot:
                 self.send(chat_id, "❌ Invalid or already used code.")
             return
 
-        if not self.is_approved(sender_id):
+        if not has_access:
             expired = str(sender_id) in (self.state.data.get("approved") or {})
             notify = self.note_pending(sender)
             if expired:
@@ -745,10 +942,20 @@ class AIBot:
                     pass
             return
 
-        if text.startswith("/start") or text.startswith("/help"):
-            self.send(chat_id,
-                      "I am HizruAi. Ask me anything in Hinglish or "
-                      "English. Use /new to start a fresh chat.")
+        if cmd in ("/start", "/help"):
+            help_text = (
+                "I am HizruAi. Ask me anything in Hinglish or English.\n"
+                "Commands: /new fresh chat, /ping, /usage, /mykey, "
+                "/redeem <code>, /lyrics <song>.\n"
+                "In groups I only work where the admin has approved "
+                "the group; then every member can use me there.")
+            if is_owner:
+                help_text += (
+                    "\nAdmin: /approve <id> <duration>, /unapprove <id>, "
+                    "/users, /gencode <duration> [count], /codes, "
+                    "/revokecodes, /style, /groups, "
+                    "/approvegroup [chat_id], /unapprovegroup [chat_id].")
+            self.send(chat_id, help_text)
             return
         if not text:
             return
@@ -789,6 +996,9 @@ class AIBot:
                         ("codes", "List redeem code status"),
                         ("revokecodes", "Revoke all unused redeem codes"),
                         ("users", "List approved and pending users"),
+                        ("groups", "List approved and pending groups"),
+                        ("approvegroup", "Approve a group: /approvegroup [chat_id]"),
+                        ("unapprovegroup", "Remove group approval: /unapprovegroup [chat_id]"),
                         ("style", "Learned user styles")]]
                 self.api.call("setMyCommands", {"commands": admin, "scope": {
                     "type": "chat", "chat_id": self.owner_id}})
@@ -801,12 +1011,14 @@ class AIBot:
                 updates = self.api.call(
                     "getUpdates",
                     {"offset": self.state.offset, "timeout": 30,
-                     "allowed_updates": ["message"]},
+                     "allowed_updates": ["message", "my_chat_member"]},
                     timeout=40)
                 for update in updates:
                     self.state.offset = int(update["update_id"]) + 1
                     if "message" in update:
                         self.handle_message(update["message"])
+                    if "my_chat_member" in update:
+                        self.handle_my_chat_member(update["my_chat_member"])
                     self.state.save()
             except KeyboardInterrupt:
                 raise

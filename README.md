@@ -6,6 +6,8 @@ usage tracking, and a personality that talks like its owner.
 ## Features
 
 - Approval-gated access: only the owner and approved users can chat
+- Group approval: the bot stays silent in a group until the owner approves that group; then every member can use it there
+- Replies are tagged to the message being answered, so group chats stay readable
 - Timed approvals: minutes, hours, days, weeks, months, or years
 - Redeem codes: generate single-use codes and let users activate access
 - `/mykey` for users to check their remaining access time
@@ -32,6 +34,9 @@ usage tracking, and a personality that talks like its owner.
 - `/gencode <duration> [count]` - Generate redeem codes
 - `/codes` - List unused redeem codes
 - `/users` - List approved and pending users
+- `/groups` - List approved and pending groups
+- `/approvegroup [chat_id]` - Approve a group (no id = current group)
+- `/unapprovegroup [chat_id]` - Remove a group's approval
 
 ## Setup
 
