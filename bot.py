@@ -12,6 +12,12 @@ Owner commands:
   /approvegroup <chat_id>         approve a group (no id = this group)
   /unapprovegroup <chat_id>       remove a group's approval
   /ping
+  /addkey <provider> <api_key> [label]   owner private chat only
+  /keys                           list saved API keys (masked)
+  /removekey <provider> <last4-or-label>
+  /provider [name ...]            show/set provider failover order
+  /model <provider> <model>       set a provider's model
+  /keyhelp                        API key help
 
 Configuration comes from environment variables:
   BOT_TOKEN, OWNER_TELEGRAM_ID, AI_API_KEY, AI_MODEL, AI_BASE_URL
@@ -243,6 +249,184 @@ class TelegramAPI:
         return result.get("result")
 
 
+# ---------- owner-managed API keys (multiple providers) ----------
+# Providers the owner can add keys for from private chat. Most speak
+# the OpenAI-compatible chat-completions API; Claude uses the
+# Anthropic messages API and Gemini its OpenAI-compatible endpoint.
+PROVIDERS = {
+    "gemini": {
+        "label": "Gemini",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "model": "gemini-flash-lite-latest",
+        "prefixes": ("AIza",),
+    },
+    "grok": {
+        "label": "Grok (xAI)",
+        "base_url": "https://api.x.ai/v1",
+        "model": "grok-3-mini",
+        "prefixes": ("xai-",),
+    },
+    "openai": {
+        "label": "OpenAI",
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-4o-mini",
+        "prefixes": ("sk-",),
+    },
+    "claude": {
+        "label": "Claude (Anthropic)",
+        "base_url": "https://api.anthropic.com/v1",
+        "model": "claude-sonnet-4-5",
+        "prefixes": ("sk-ant-",),
+    },
+    "deepseek": {
+        "label": "DeepSeek",
+        "base_url": "https://api.deepseek.com/v1",
+        "model": "deepseek-chat",
+        "prefixes": ("sk-",),
+    },
+    "openrouter": {
+        "label": "OpenRouter",
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o-mini",
+        "prefixes": ("sk-or-",),
+    },
+    "mistral": {
+        "label": "Mistral",
+        "base_url": "https://api.mistral.ai/v1",
+        "model": "mistral-small-latest",
+        "prefixes": (),
+    },
+}
+DEFAULT_PROVIDER_ORDER = ["gemini", "grok", "openai", "claude",
+                          "deepseek", "openrouter", "mistral"]
+API_KEYS_PATH = BASE_DIR / "api_keys.json"
+
+
+def mask_key(key: str) -> str:
+    return "••••" + key[-4:] if len(key) >= 4 else "••••"
+
+
+class ProviderError(Exception):
+    def __init__(self, status: int | None, message: str = ""):
+        super().__init__(message or f"HTTP {status}")
+        self.status = status
+
+
+class ApiKeyStore:
+    """Owner-added API keys, kept in a private runtime file.
+
+    Keys live only in api_keys.json (0600) next to the bot: never in
+    the repo, state.json, logs, or chat replies. Everything shown to
+    anyone is masked to the last 4 characters.
+    """
+
+    def __init__(self, path: Path = API_KEYS_PATH) -> None:
+        self.path = path
+        self.data: dict[str, Any] = {"keys": [], "order": [],
+                                     "models": {}, "rr": {}}
+        if path.exists():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    self.data.update(loaded)
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    def save(self) -> None:
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        tmp.replace(self.path)
+        os.chmod(self.path, 0o600)
+
+    def order(self) -> list[str]:
+        saved = [p for p in (self.data.get("order") or [])
+                 if p in PROVIDERS]
+        return saved or list(DEFAULT_PROVIDER_ORDER)
+
+    def set_order(self, order: list[str]) -> None:
+        self.data["order"] = order
+        self.save()
+
+    def model_for(self, provider: str) -> str:
+        custom = (self.data.get("models") or {}).get(provider)
+        if custom:
+            return str(custom)
+        if provider == "gemini":
+            env_model = os.getenv("AI_MODEL", "").strip()
+            if env_model:
+                return env_model
+        return PROVIDERS[provider]["model"]
+
+    def set_model(self, provider: str, model: str) -> None:
+        self.data.setdefault("models", {})[provider] = model
+        self.save()
+
+    def keys_for(self, provider: str) -> list[dict[str, Any]]:
+        return [k for k in self.data.get("keys", [])
+                if k.get("provider") == provider]
+
+    def rotated_keys(self, provider: str) -> list[dict[str, Any]]:
+        """Keys for a provider, starting after the last one used."""
+        keys = self.keys_for(provider)
+        if len(keys) <= 1:
+            return keys
+        start = int((self.data.get("rr") or {}).get(provider, 0)) % len(keys)
+        return keys[start:] + keys[:start]
+
+    def add_key(self, provider: str, key: str, label: str = "") -> str:
+        """Returns 'added' or 'exists'. Never echoes the key."""
+        for record in self.data.get("keys", []):
+            if record.get("provider") == provider \
+                    and record.get("key") == key:
+                return "exists"
+        if not label:
+            label = f"{provider}-{len(self.keys_for(provider)) + 1}"
+        self.data.setdefault("keys", []).append({
+            "provider": provider,
+            "key": key,
+            "label": label,
+            "added_at": int(time.time()),
+            "requests": 0,
+            "errors": 0,
+            "last_status": "new",
+        })
+        self.save()
+        return "added"
+
+    def remove_key(self, provider: str, needle: str) -> dict | None:
+        keys = self.data.get("keys", [])
+        for i, record in enumerate(keys):
+            if record.get("provider") != provider:
+                continue
+            if needle == record.get("label") \
+                    or needle == str(record.get("key", ""))[-4:]:
+                removed = keys.pop(i)
+                self.save()
+                return removed
+        return None
+
+    def note_result(self, provider: str, key: str, ok: bool,
+                    status: int | None = None) -> None:
+        for record in self.data.get("keys", []):
+            if record.get("provider") == provider \
+                    and record.get("key") == key:
+                record["requests"] = int(record.get("requests", 0)) + 1
+                if ok:
+                    record["last_status"] = "ok"
+                    keys = self.keys_for(provider)
+                    idx = keys.index(record)
+                    self.data.setdefault("rr", {})[provider] = idx + 1
+                else:
+                    record["errors"] = int(record.get("errors", 0)) + 1
+                    record["last_status"] = (
+                        f"error {status}" if status else "error")
+                break
+        self.save()
+
+
+
 class AIBot:
     def __init__(self, api: TelegramAPI, state: State | None = None) -> None:
         self.api = api
@@ -255,6 +439,9 @@ class AIBot:
             r"[,\s]+", os.getenv("STICKER_PACKS", "")) if p.strip()]
         self._sticker_pack_failed_at: dict[str, float] = {}
         self._last_sticker: dict[int, str] = {}
+        self.key_store = ApiKeyStore()
+        # Guided /addkey flow state, owner private chat only.
+        self._key_flow: dict[int, dict[str, str]] = {}
 
     # ---------- approval ----------
     def is_approved(self, user_id: int | None) -> bool:
@@ -421,26 +608,15 @@ class AIBot:
         self.approve(user_id, seconds)
         return seconds
 
-    # ---------- Gemini ----------
-    def ai_reply(self, text: str, chat_key: str,
-                 learned_style: str = "") -> str | None:
-        model = os.getenv("AI_MODEL", "").strip()
-        if not model:
-            return None
-        base_url = os.getenv(
-            "AI_BASE_URL",
-            "https://generativelanguage.googleapis.com/v1beta/openai",
-        ).rstrip("/")
+    # ---------- AI providers ----------
+    def _system_prompt(self, learned_style: str = "") -> str:
         style_notes = ""
         try:
             style_notes = (Path(__file__).parent / "sumit-style.txt").read_text(
                 encoding="utf-8")[:2000]
         except OSError:
             pass
-        history = self._history.setdefault(chat_key, [])
-        messages = [{
-            "role": "system",
-            "content": (
+        return (
                 "You are HizruAi, a helpful AI assistant inside Telegram. "
                 "Your name is HizruAi and you always identify as HizruAi. "
                 "Never mention Gemini, Google, or any underlying model or "
@@ -462,12 +638,88 @@ class AIBot:
                 + " Be direct, clear and "
                 "practical. Use short paragraphs and simple lists when "
                 "useful. Do not use markdown tables. Never claim to be human." "Never ask the sender what work they have or what they want: do not say 'kya kaam hai', 'bol kya kaam hai', 'kya chahiye', 'kaam bata', 'what do you want' or similar, and do not end replies by asking about work or help. Just reply directly to whatever they said." "Do not say 'bhai' again and again; use it rarely or not at all. If the sender abuses or swears at you, do not stay polite: abuse back heavier in Sumit's style, like 'bol madarchod', 'bol betichod', 'teri dadi ki chut me kala naag', 'teri bua ki bhosdi', 'teri mosi ki chut'. Use this heavy abuse only when the sender starts abusing first." "Make up more abuses in the same style yourself, mixing maa, behen, bua, mosi, dadi, nani, chachi, tai with new combinations every time, like 'teri nani ki chut me bichhu', 'teri chachi ki bhosdi me truck ghusa du', 'teri tai ki chut pe laat maru', 'teri maa ki chut me aag laga du', 'teri behen ki bhosdi faad du'. Do not repeat the same abuse again and again; keep inventing fresh ones in this style." "Every abuse must be different and unique: never repeat an abuse you already used in this conversation, and do not reuse the same pattern with just one word changed. Change the relative, the body part, the animal or object, and the action every single time so each abuse feels freshly invented."
-            ),
-        }]
-        messages.extend(history[-10:])
-        messages.append({"role": "user", "content": text})
+        )
+
+    @staticmethod
+    def _post_json(request: urllib.request.Request,
+                   timeout: int = 60) -> dict[str, Any]:
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                raise RuntimeError("redirect refused")
+
+        opener = urllib.request.build_opener(NoRedirect())
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            # Never surface the response body: errors stay generic so
+            # no key material can leak into logs or chat.
+            exc.read()
+            raise ProviderError(exc.code) from exc
+        except Exception as exc:
+            raise ProviderError(None, type(exc).__name__) from exc
+
+    def _provider_chat(self, provider: str, key: str, model: str,
+                       messages: list[dict[str, Any]],
+                       max_tokens: int = 1200,
+                       temperature: float = 0.7) -> tuple[str, dict | None]:
+        """One chat request to an owner-added key. Raises ProviderError."""
+        base_url = PROVIDERS[provider]["base_url"]
+        if provider == "claude":
+            system = ""
+            chat = []
+            for msg in messages:
+                if msg.get("role") == "system":
+                    system = str(msg.get("content") or "")
+                else:
+                    chat.append({"role": msg["role"],
+                                 "content": msg["content"]})
+            payload: dict[str, Any] = {"model": model, "messages": chat,
+                                       "max_tokens": max_tokens,
+                                       "temperature": temperature}
+            if system:
+                payload["system"] = system
+            request = urllib.request.Request(
+                f"{base_url}/messages",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json",
+                         "x-api-key": key,
+                         "anthropic-version": "2023-06-01"},
+                method="POST")
+            result = self._post_json(request)
+            text = "".join(block.get("text", "")
+                           for block in result.get("content", [])
+                           if block.get("type") == "text").strip()
+            return text, result.get("usage")
         payload = {"model": model, "messages": messages,
-                   "temperature": 0.7, "max_tokens": 1200}
+                   "temperature": temperature, "max_tokens": max_tokens}
+        request = urllib.request.Request(
+            f"{base_url}/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {key}"}, method="POST")
+        result = self._post_json(request)
+        text = result["choices"][0]["message"]["content"].strip()
+        return text, result.get("usage")
+
+    def _builtin_gemini_chat(self, messages: list[dict[str, Any]],
+                             max_tokens: int = 1200,
+                             temperature: float = 0.7
+                             ) -> tuple[str, dict | None]:
+        """The bot's built-in Gemini access (env key / secret store).
+
+        Always kept as the final fallback so the bot keeps working
+        even when no owner-added keys exist or all of them fail.
+        """
+        model = os.getenv("AI_MODEL", "").strip()
+        if not model:
+            raise ProviderError(None, "no built-in model configured")
+        base_url = os.getenv(
+            "AI_BASE_URL",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+        ).rstrip("/")
+        payload = {"model": model, "messages": messages,
+                   "temperature": temperature, "max_tokens": max_tokens}
         request = urllib.request.Request(
             f"{base_url}/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
@@ -476,27 +728,83 @@ class AIBot:
             api_key = os.getenv("AI_API_KEY", "").strip()
             if api_key:
                 request.add_header("Authorization", f"Bearer {api_key}")
-
-            class NoRedirect(urllib.request.HTTPRedirectHandler):
-                def redirect_request(self, *args, **kwargs):
-                    raise RuntimeError("redirect refused")
-
-            opener = urllib.request.build_opener(NoRedirect())
-            with opener.open(request, timeout=60) as response:
-                result = json.loads(response.read().decode("utf-8"))
-            record_ai_usage("ai-bot", result.get("usage"))
-            reply = result["choices"][0]["message"]["content"].strip()
-            reply = re.sub(r"\bGemini\b", "HizruAi", reply, flags=re.IGNORECASE)
-            reply = re.sub(r"\bGoogle AI\b", "HizruAi", reply, flags=re.IGNORECASE)
-            if reply:
-                history.append({"role": "user", "content": text})
-                history.append({"role": "assistant", "content": reply})
-                del history[:-12]
-            return reply or None
+            result = self._post_json(request)
+        except ProviderError:
+            raise
         except Exception as exc:
-            record_ai_usage("ai-bot", error=str(exc))
-            print(f"AI reply failed: {exc}", file=sys.stderr)
+            raise ProviderError(None, type(exc).__name__) from exc
+        text = result["choices"][0]["message"]["content"].strip()
+        return text, result.get("usage")
+
+    def ai_reply(self, text: str, chat_key: str,
+                 learned_style: str = "") -> str | None:
+        history = self._history.setdefault(chat_key, [])
+        messages = [{"role": "system",
+                     "content": self._system_prompt(learned_style)}]
+        messages.extend(history[-10:])
+        messages.append({"role": "user", "content": text})
+        # Attempt order: providers in the owner's order, keys rotated
+        # per provider, built-in Gemini right after added Gemini keys
+        # (or last if Gemini is not in the order at all).
+        attempts: list[tuple[str, dict | None]] = []
+        order = self.key_store.order()
+        for provider in order:
+            for record in self.key_store.rotated_keys(provider):
+                attempts.append((provider, record))
+            if provider == "gemini":
+                attempts.append(("gemini", None))
+        if "gemini" not in order:
+            attempts.append(("gemini", None))
+        reply = None
+        for provider, record in attempts:
+            try:
+                if record is None:
+                    reply, usage = self._builtin_gemini_chat(messages)
+                    record_ai_usage("ai-bot", usage)
+                else:
+                    model = self.key_store.model_for(provider)
+                    reply, usage = self._provider_chat(
+                        provider, record["key"], model, messages)
+                    self.key_store.note_result(provider, record["key"],
+                                               True)
+                    if provider == "gemini":
+                        record_ai_usage("ai-bot", usage)
+                if reply:
+                    break
+                reply = None
+            except Exception as exc:
+                status = exc.status if isinstance(exc, ProviderError) \
+                    else None
+                if record is None:
+                    record_ai_usage("ai-bot",
+                                        error=f"HTTP {status}" if status
+                                        else "request failed")
+                else:
+                    self.key_store.note_result(provider, record["key"],
+                                               False, status)
+                    if provider == "gemini":
+                        record_ai_usage(
+                            "ai-bot",
+                            error=f"HTTP {status}" if status
+                            else "request failed")
+                # 429/401/403/quota and any other failure: try the
+                # next key, then the next provider.
+                print(f"AI attempt failed ({provider}"
+                      f"{'' if record is None else ' ' + mask_key(record['key'])}"
+                      f"): HTTP {status}", file=sys.stderr)
+                reply = None
+                continue
+        if not reply:
             return None
+        for name in ("Gemini", "Google AI", "Grok", "xAI", "OpenAI",
+                     "ChatGPT", "Claude", "Anthropic", "DeepSeek",
+                     "OpenRouter", "Mistral"):
+            reply = re.sub(rf"\b{re.escape(name)}\b", "HizruAi", reply,
+                           flags=re.IGNORECASE)
+        history.append({"role": "user", "content": text})
+        history.append({"role": "assistant", "content": reply})
+        del history[:-12]
+        return reply or None
 
 
     # ---------- owner name filter ----------
@@ -775,58 +1083,55 @@ class AIBot:
         if data[4:8] == b"ftyp" or data[:4] == b"\x1aE\xdf\xa3":
             return None
         mime = "image/webp" if data[:4] == b"RIFF" else "image/jpeg"
-        model = os.getenv("AI_MODEL", "").strip()
-        if not model:
+        # Vision runs on Gemini keys only. If the owner's active
+        # (first) provider is not Gemini, skip vision entirely and
+        # let the caller fall back to cached/emoji matching.
+        if self.key_store.order()[0] != "gemini":
             return None
-        base_url = os.getenv(
-            "AI_BASE_URL",
-            "https://generativelanguage.googleapis.com/v1beta/openai",
-        ).rstrip("/")
-        payload = {
-            "model": model,
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": (
-                        "Look at this sticker/GIF image, including any text "
-                        "written in it. Reply with ONLY one emoji that best "
-                        "matches its mood and meaning, nothing else.")},
-                    {"type": "image_url", "image_url": {
-                        "url": f"data:{mime};base64,"
-                               + base64.b64encode(data).decode()}},
-                ],
-            }],
-            "temperature": 0.2,
-            "max_tokens": 10,
-        }
-        request = urllib.request.Request(
-            f"{base_url}/chat/completions",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            api_key = os.getenv("AI_API_KEY", "").strip()
-            if api_key:
-                request.add_header("Authorization", f"Bearer {api_key}")
-
-            class NoRedirect(urllib.request.HTTPRedirectHandler):
-                def redirect_request(self, *args, **kwargs):
-                    raise RuntimeError("redirect refused")
-
-            opener = urllib.request.build_opener(NoRedirect())
-            with opener.open(request, timeout=30) as response:
-                result = json.loads(response.read().decode("utf-8"))
-            record_ai_usage("ai-bot", result.get("usage"))
-            reply = result["choices"][0]["message"]["content"].strip()
-            emoji_match = re.search(
-                r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", reply)
-            mood = emoji_match.group(0) if emoji_match else None
-        except Exception as exc:
-            record_ai_usage("ai-bot", error=str(exc))
-            print(f"Sticker mood classification failed: {exc}",
-                  file=sys.stderr)
-            mood = None
+        messages = [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": (
+                    "Look at this sticker/GIF image, including any text "
+                    "written in it. Reply with ONLY one emoji that best "
+                    "matches its mood and meaning, nothing else.")},
+                {"type": "image_url", "image_url": {
+                    "url": f"data:{mime};base64,"
+                           + base64.b64encode(data).decode()}},
+            ],
+        }]
+        mood = None
+        attempts: list[dict | None] = list(
+            self.key_store.rotated_keys("gemini")) + [None]
+        for record in attempts:
+            try:
+                if record is None:
+                    reply, usage = self._builtin_gemini_chat(
+                        messages, max_tokens=10, temperature=0.2)
+                else:
+                    reply, usage = self._provider_chat(
+                        "gemini", record["key"],
+                        self.key_store.model_for("gemini"), messages,
+                        max_tokens=10, temperature=0.2)
+                    self.key_store.note_result("gemini", record["key"],
+                                               True)
+                record_ai_usage("ai-bot", usage)
+                emoji_match = re.search(
+                    r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", reply)
+                mood = emoji_match.group(0) if emoji_match else None
+                break
+            except Exception as exc:
+                status = exc.status if isinstance(exc, ProviderError) \
+                    else None
+                if record is not None:
+                    self.key_store.note_result("gemini", record["key"],
+                                               False, status)
+                record_ai_usage(
+                    "ai-bot",
+                    error=f"HTTP {status}" if status else "request failed")
+                print(f"Sticker mood classification failed: HTTP {status}",
+                      file=sys.stderr)
+                mood = None
         if unique:
             cache[unique] = mood or ""
             if len(cache) > 500:
@@ -950,6 +1255,264 @@ class AIBot:
                         pass
         # Last fallback: a short text reply in the bot's usual style.
         self.send(chat_id, "ha lode")
+
+    # ---------- owner API key commands (private chat only) ----------
+    KEY_COMMANDS = ("/addkey", "/keys", "/removekey", "/provider",
+                    "/model", "/keyhelp")
+
+    def _key_help_text(self) -> str:
+        providers = ", ".join(PROVIDERS)
+        return (
+            "🔑 API keys (owner only, private chat only)\n"
+            f"Providers: {providers}\n\n"
+            "/addkey <provider> <api_key> [label] - add a key\n"
+            "/addkey - guided step-by-step add\n"
+            "/keys - list saved keys (masked, last 4 only)\n"
+            "/removekey <provider> <last4-or-label> - remove a key\n"
+            "/provider - show failover order and models\n"
+            "/provider grok gemini - set failover order\n"
+            "/model <provider> <model> - set a provider's model\n"
+            "/model <provider> reset - back to the default model\n\n"
+            "Multiple keys per provider are fine: the bot rotates "
+            "between them and fails over to the next key/provider on "
+            "rate-limit or auth errors. The built-in Gemini access "
+            "always stays as the final fallback.\n"
+            "Add 'test' at the end of /addkey to test the key with one "
+            "tiny request (uses a little quota); without it the key is "
+            "only format-checked.\n"
+            "⚠️ Keys are stored only on this server in a private file "
+            "and are never shown again. Telegram bots cannot delete "
+            "your messages in private chat, so please delete your "
+            "/addkey message yourself after adding a key.")
+
+    def _add_key_and_report(self, chat_id: int, provider: str, key: str,
+                            label: str = "", test: bool = False) -> None:
+        result = self.key_store.add_key(provider, key, label)
+        record = next((r for r in self.key_store.keys_for(provider)
+                       if r.get("key") == key), {})
+        lines = []
+        if result == "exists":
+            lines.append(f"ℹ️ That {PROVIDERS[provider]['label']} key "
+                         f"({mask_key(key)}) is already saved as "
+                         f"'{record.get('label')}'.")
+        else:
+            lines.append(f"✅ {PROVIDERS[provider]['label']} key saved: "
+                         f"{mask_key(key)} (label: {record.get('label')})")
+            prefixes = PROVIDERS[provider]["prefixes"]
+            if prefixes and not key.startswith(prefixes):
+                lines.append("Note: the key format looks unusual for "
+                             "this provider, but it was saved as given.")
+            count = len(self.key_store.keys_for(provider))
+            lines.append(f"{PROVIDERS[provider]['label']} keys now: "
+                         f"{count}. Provider order: "
+                         + " → ".join(self.key_store.order()))
+        if test:
+            try:
+                self._provider_chat(
+                    provider, key, self.key_store.model_for(provider),
+                    [{"role": "user", "content": "hi"}],
+                    max_tokens=1, temperature=0)
+                self.key_store.note_result(provider, key, True)
+                lines.append("🧪 Test request: OK, the key works.")
+            except Exception as exc:
+                status = exc.status if isinstance(exc, ProviderError) \
+                    else None
+                self.key_store.note_result(provider, key, False, status)
+                lines.append(f"🧪 Test request failed"
+                             f"{f' (HTTP {status})' if status else ''}. "
+                             "The key is saved; check it is correct and "
+                             "has quota.")
+        lines.append("Please delete your message containing the key.")
+        self.send(chat_id, "\n".join(lines))
+
+    def handle_key_commands(self, chat_id: int, sender_id: int, text: str,
+                            cmd: str, is_owner: bool,
+                            is_group: bool) -> bool:
+        """Owner-only API key management. Returns True if handled."""
+        flow = self._key_flow.get(sender_id)
+        if cmd not in self.KEY_COMMANDS and not flow:
+            return False
+        if is_group:
+            return True  # stay silent in groups, reveal nothing
+        if not is_owner:
+            self._key_flow.pop(sender_id, None)
+            self.send(chat_id, "This command is only for the bot owner.")
+            return True
+        # Guided flow steps (plain text replies from the owner).
+        if flow and cmd not in self.KEY_COMMANDS:
+            if text.strip().lower() in ("/cancel", "cancel"):
+                self._key_flow.pop(sender_id, None)
+                self.send(chat_id, "Cancelled. No key was added.")
+                return True
+            if flow.get("step") == "provider":
+                provider = text.strip().lower()
+                if provider not in PROVIDERS:
+                    self.send(chat_id, "Unknown provider. Send one of: "
+                                       + ", ".join(PROVIDERS)
+                                       + "\nOr send cancel.")
+                    return True
+                flow["provider"] = provider
+                flow["step"] = "key"
+                self.send(chat_id,
+                          f"Send the {PROVIDERS[provider]['label']} API "
+                          "key now. You can add a label after it, and "
+                          "'test' at the end to test it.\n"
+                          "Format: <api_key> [label] [test]")
+                return True
+            if flow.get("step") == "key":
+                provider = flow["provider"]
+                self._key_flow.pop(sender_id, None)
+                parts = text.split()
+                test = bool(parts and parts[-1].lower() == "test")
+                if test:
+                    parts = parts[:-1]
+                if not parts or len(parts[0]) < 10:
+                    self.send(chat_id, "That does not look like an API "
+                                       "key. Nothing was saved. "
+                                       "Run /addkey to try again.")
+                    return True
+                self._add_key_and_report(
+                    chat_id, provider, parts[0],
+                    " ".join(parts[1:]), test)
+                return True
+        self._key_flow.pop(sender_id, None)
+        parts = text.split()
+        if cmd == "/keyhelp":
+            self.send(chat_id, self._key_help_text())
+        elif cmd == "/addkey":
+            if len(parts) == 1:
+                self._key_flow[sender_id] = {"step": "provider"}
+                self.send(chat_id,
+                          "Which provider is the key for? Send one of:\n"
+                          + ", ".join(PROVIDERS)
+                          + "\nOr send cancel.")
+                return True
+            test = bool(len(parts) >= 4 and parts[-1].lower() == "test")
+            if test:
+                parts = parts[:-1]
+            if len(parts) < 3:
+                self.send(chat_id, "Format: /addkey <provider> <api_key> "
+                                   "[label] [test]\nProviders: "
+                                   + ", ".join(PROVIDERS))
+                return True
+            provider = parts[1].lower()
+            if provider not in PROVIDERS:
+                self.send(chat_id, "Unknown provider. Use one of: "
+                                   + ", ".join(PROVIDERS))
+                return True
+            if len(parts[2]) < 10:
+                self.send(chat_id, "That does not look like an API key. "
+                                   "Nothing was saved.")
+                return True
+            self._add_key_and_report(chat_id, provider, parts[2],
+                                     " ".join(parts[3:]), test)
+        elif cmd == "/keys":
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            lines = ["🔑 Saved API keys (masked)"]
+            any_keys = False
+            for provider in self.key_store.order():
+                records = self.key_store.keys_for(provider)
+                if not records:
+                    continue
+                any_keys = True
+                lines.append(f"\n{PROVIDERS[provider]['label']} "
+                             f"(model: {self.key_store.model_for(provider)})")
+                for r in records:
+                    added = datetime.fromtimestamp(
+                        int(r.get("added_at", 0)),
+                        ZoneInfo("Asia/Kolkata")).strftime("%d %b %Y")
+                    lines.append(
+                        f"- `{r.get('label')}` {mask_key(str(r.get('key', '')))}"
+                        f" · {r.get('last_status', 'new')}"
+                        f" · {int(r.get('requests', 0))} req"
+                        f" · {int(r.get('errors', 0))} err"
+                        f" · added {added}")
+            if not any_keys:
+                lines.append("\nNo keys saved yet. Add one with /addkey.")
+            lines.append("\nBuilt-in Gemini access: active "
+                         "(final fallback)")
+            lines.append("Provider order: "
+                         + " → ".join(self.key_store.order()))
+            self.send(chat_id, "\n".join(lines), parse_mode="Markdown")
+        elif cmd == "/removekey":
+            if len(parts) < 3:
+                self.send(chat_id, "Format: /removekey <provider> "
+                                   "<last4-or-label>\nSee /keys for "
+                                   "labels.")
+                return True
+            provider = parts[1].lower()
+            if provider not in PROVIDERS:
+                self.send(chat_id, "Unknown provider. Use one of: "
+                                   + ", ".join(PROVIDERS))
+                return True
+            removed = self.key_store.remove_key(provider, parts[2])
+            if removed:
+                self.send(chat_id,
+                          f"🗑️ Removed {PROVIDERS[provider]['label']} key "
+                          f"{mask_key(str(removed.get('key', '')))} "
+                          f"(label: {removed.get('label')}).")
+            else:
+                self.send(chat_id, "No matching key found. Check /keys "
+                                   "for the label or last 4 characters.")
+        elif cmd == "/provider":
+            if len(parts) == 1:
+                lines = ["Provider failover order:"]
+                for i, provider in enumerate(self.key_store.order(), 1):
+                    count = len(self.key_store.keys_for(provider))
+                    extra = (" + built-in fallback"
+                             if provider == "gemini" else "")
+                    lines.append(
+                        f"{i}. {provider} ({PROVIDERS[provider]['label']})"
+                        f" - {count} key(s){extra}, model: "
+                        f"{self.key_store.model_for(provider)}")
+                lines.append("\nSet order: /provider grok gemini openai")
+                self.send(chat_id, "\n".join(lines))
+                return True
+            wanted = [p.lower().strip(",") for p in parts[1:]]
+            invalid = [p for p in wanted if p not in PROVIDERS]
+            if invalid:
+                self.send(chat_id, "Unknown provider(s): "
+                                   + ", ".join(invalid)
+                                   + "\nUse: " + ", ".join(PROVIDERS))
+                return True
+            order = list(dict.fromkeys(wanted))
+            order += [p for p in DEFAULT_PROVIDER_ORDER
+                      if p not in order]
+            self.key_store.set_order(order)
+            self.send(chat_id, "✅ Provider order set: "
+                               + " → ".join(order)
+                               + "\n(Providers you did not name stay "
+                                 "after, in default order.)")
+        elif cmd == "/model":
+            if len(parts) == 1:
+                lines = ["Models:"]
+                for provider in self.key_store.order():
+                    lines.append(f"- {provider}: "
+                                 f"{self.key_store.model_for(provider)}")
+                lines.append("\nSet: /model <provider> <model>")
+                self.send(chat_id, "\n".join(lines))
+                return True
+            if len(parts) < 3:
+                self.send(chat_id, "Format: /model <provider> <model>")
+                return True
+            provider = parts[1].lower()
+            if provider not in PROVIDERS:
+                self.send(chat_id, "Unknown provider. Use one of: "
+                                   + ", ".join(PROVIDERS))
+                return True
+            if parts[2].lower() == "reset":
+                (self.key_store.data.get("models") or {}).pop(provider,
+                                                               None)
+                self.key_store.save()
+                self.send(chat_id,
+                          f"✅ {provider} model reset to "
+                          f"{self.key_store.model_for(provider)}.")
+            else:
+                self.key_store.set_model(provider, parts[2])
+                self.send(chat_id, f"✅ {provider} model set to "
+                                   f"{parts[2]}.")
+        return True
 
     # ---------- handlers ----------
     def send(self, chat_id: int, text: str,
@@ -1090,6 +1653,11 @@ class AIBot:
                         pass
             return
 
+        # Owner API key commands: private chat only, silent in groups.
+        if self.handle_key_commands(chat_id, sender_id, text, cmd,
+                                    is_owner, is_group):
+            return
+
         # Unapproved group: stay completely silent there (no refusal
         # spam), just tell the owner once so they can approve it.
         if is_group and not group_approved:
@@ -1125,6 +1693,22 @@ class AIBot:
             daily_limit = int(os.getenv("GEMINI_DAILY_LIMIT", "500"))
             by = today.get("by_source") or {}
             by_text = ", ".join(f"{k}: {v}" for k, v in sorted(by.items())) or "none"
+            extra = ""
+            if is_owner and not is_group:
+                key_lines = []
+                for provider in self.key_store.order():
+                    for r in self.key_store.keys_for(provider):
+                        key_lines.append(
+                            f"- {provider} `{r.get('label')}` "
+                            f"{mask_key(str(r.get('key', '')))}: "
+                            f"{int(r.get('requests', 0))} req, "
+                            f"{int(r.get('errors', 0))} err, "
+                            f"{r.get('last_status', 'new')}")
+                extra = ("\n\n🔑 Owner API keys (all-time):\n"
+                         + ("\n".join(key_lines) if key_lines
+                            else "- none saved, built-in Gemini only")
+                         + "\nProvider order: "
+                         + " → ".join(self.key_store.order()))
             self.send(chat_id,
                       f"📊 HizruAi usage (today, Pacific date {day})\n"
                       f"Requests: {requests} / ~{daily_limit} (approx free limit)\n"
@@ -1137,7 +1721,8 @@ class AIBot:
                       "Note: this is the count from our bots. The exact limit is "
                       "shown on the AI Studio rate-limit page, and it resets at "
                       "midnight Pacific "
-                      "(approx 1:30 PM IST).")
+                      "(approx 1:30 PM IST)." + extra,
+                      parse_mode="Markdown" if extra else None)
             return
 
         if is_owner and cmd == "/approve":
@@ -1392,7 +1977,10 @@ class AIBot:
                     "\nAdmin: /approve <id> <duration>, /unapprove <id>, "
                     "/users, /gencode <duration> [count], /codes, "
                     "/revokecodes, /style, /stickers, /groups, "
-                    "/approvegroup [chat_id], /unapprovegroup [chat_id].")
+                    "/approvegroup [chat_id], /unapprovegroup [chat_id]."
+                    + ("\nAPI keys (private chat): /addkey, /keys, "
+                       "/removekey, /provider, /model, /keyhelp."
+                       if not is_group else ""))
             self.send(chat_id, help_text)
             return
         if incoming_sticker:
@@ -1446,6 +2034,12 @@ class AIBot:
                         ("groups", "List approved and pending groups"),
                         ("approvegroup", "Approve a group: /approvegroup [chat_id]"),
                         ("unapprovegroup", "Remove group approval: /unapprovegroup [chat_id]"),
+                        ("addkey", "Add API key: /addkey <provider> <key>"),
+                        ("keys", "List saved API keys (masked)"),
+                        ("removekey", "Remove API key: /removekey <provider> <last4>"),
+                        ("provider", "Show/set provider failover order"),
+                        ("model", "Show/set provider model"),
+                        ("keyhelp", "API key help"),
                         ("stickers", "Sticker pool stats"),
                         ("style", "Learned user styles")]]
                 self.api.call("setMyCommands", {"commands": admin, "scope": {

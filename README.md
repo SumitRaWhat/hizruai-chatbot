@@ -18,6 +18,7 @@ usage tracking, and a personality that talks like its owner.
 - Short, rough Hinglish replies in the owner's talking style
 - English bot messages and command descriptions
 - Command menu registered with Telegram, admin commands visible only to the owner
+- Owner-managed API keys: the owner can add multiple keys for Gemini, Grok (xAI), OpenAI, Claude, DeepSeek, OpenRouter and Mistral from private chat; the bot rotates between keys and fails over to the next key/provider on rate-limit or auth errors, with the built-in Gemini access as the final fallback
 
 ## Commands
 
@@ -40,6 +41,12 @@ usage tracking, and a personality that talks like its owner.
 - `/approvegroup [chat_id]` - Approve a group (no id = current group)
 - `/unapprovegroup [chat_id]` - Remove a group's approval
 - `/stickers` - Sticker pool stats
+- `/addkey <provider> <api_key> [label] [test]` - Add an API key (owner, private chat only; `/addkey` alone starts a guided flow)
+- `/keys` - List saved API keys (masked, last 4 characters only)
+- `/removekey <provider> <last4-or-label>` - Remove a saved API key
+- `/provider [name ...]` - Show or set the provider failover order
+- `/model <provider> <model>` - Set a provider's model (`reset` for default)
+- `/keyhelp` - API key help
 
 ## Setup
 
@@ -50,6 +57,16 @@ usage tracking, and a personality that talks like its owner.
    Optionally set `STICKER_PACKS` to a comma-separated list of sticker
    pack names to reply from; packs people send are learned automatically.
 4. Run `python3 bot.py`.
+
+### API keys
+
+The owner can add extra provider API keys at runtime with `/addkey` in
+private chat (Gemini, Grok, OpenAI, Claude, DeepSeek, OpenRouter,
+Mistral). Keys are stored only on the server in a private `api_keys.json`
+file (0600 permissions), are never shown again except masked to the last
+4 characters, and must never be committed to this repository. Telegram
+bots cannot delete the owner's messages in private chat, so delete your
+`/addkey` message yourself after adding a key.
 
 ## Hosting
 
