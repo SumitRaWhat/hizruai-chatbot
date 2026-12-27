@@ -867,6 +867,83 @@ class AIBot:
         "Abe gandu ke bacche, Sumit Rawat ke baare me sawaal krne se pehle apni maa se puch tera asli baap kaun hai. Phir aake baat kr bsdk.",
     )
 
+    RELATIVE_CLAIM_REPLIES = (
+        "Abe madarchod, Sumit tera bhai kabse ho gaya? Teri maa ki chut, jhootha rishta jodne chala hai bsdk. Apne asli baap ko dhund pehle, Sumit ka naam chhod.",
+        "Betichod, Sumit ko apna beta bol raha hai? Teri behen ki chut me ghus ke puch tera beta kaun hai. Sumit se rishta jodna band kr lawde.",
+        "Abe bhosdiwale, Sumit tera rishtedar nahi hai, samjha? Teri bua ki mkc, mosi ki chut, dadi ki chut — teeno ko leke nikal yahan se jhoothe.",
+        "Madarchod, bhai jesa bolke chipak raha hai Sumit se? Teri maa randi, behen randi, aur tu unka dalaal. Aukaat me reh, rishta mat jod.",
+        "Abe lawde, main Sumit ka chacha hu bolne ki aukaat hai teri? Teri chachi ki chut, tai ki chut, pehle apne ghar ka hisaab de chutiye.",
+        "Chutiye, Sumit mera bhai hai ye jhooth bolte sharam nahi aayi? Teri dadi ki chut me pura gaon ghusa hai, wahan jaake apna bhai dhund.",
+        "Abe gandu, Sumit ko beta bol raha hai buddhe bhosdike? Teri beti ki chut, bahu ki chut, apne khandan ko sambhal, Sumit tera khuch nahi lagta.",
+        "Betichod saale, rishtedari ka drama band kr. Teri maa ki chut faad dunga gaaliyo se agar Sumit ka naam apne gande khandan se joda to.",
+        "Abe madarchod, Sumit tera mama/chacha/bhai khuch nahi hai. Teri mami ki mkc, bua ki mkc, jaake apni maa se puch tera asli khandan kaun sa hai.",
+        "Lawde ke baal, bhai jesa hai bolke fayda uthana hai kya? Teri behen ki chut me lund daal ke ghuma dunga, Sumit se door reh bsdk.",
+        "Abe bhosdike, Sumit Rawat tera rishtedar hota to teri aukaat itni gandi na hoti. Teri maa ki mkc, jhootha rishta jodna band kr.",
+        "Madarchod, mera beta hai Sumit? Teri maa se puch raat ko kis kis ke bistar pe thi, tab pata chalega tera beta kaun hai. Sumit ka naam mat le.",
+        "Abe chutiye, cousin rishtedar ka jhooth bol raha hai? Teri tai ki chut, chachi ki chut, mosi ki chut — sab ek saath padegi agar phir rishta joda to.",
+        "Betichod, Sumit ko bhai bolne se pehle apni behen ko sambhal, wo mohalle bhar ki randi hai. Teri maa ki chut, aukaat me reh lawde.",
+        "Abe gandu ke bacche, Sumit tera baap bhi nahi, bhai bhi nahi, beta bhi nahi. Teri dadi nani bua mosi sab ki mkc, nikal yahan se.",
+        "Madarchod jhoothe, rishta jod jod ke thak gaya hoga. Teri maa behen bua teeno ki chut, Sumit ka ek baal bhi tera rishtedar nahi hai bsdk.",
+    )
+    RELATIVE_WORDS = (
+        "bhai", "brother", "bro", "beta", "bete", "son", "behen", "behn",
+        "sister", "baap", "father", "papa", "dad", "maa", "mother", "mom",
+        "chacha", "chachi", "mama", "mami", "mausa", "mausi", "mosi",
+        "bua", "phupha", "tau", "tai", "taya", "dada", "dadi", "nana",
+        "nani", "bhatija", "bhatiji", "bhanja", "bhanji", "cousin",
+        "relative", "rishtedar", "rishtedaar", "khandan", "parivar",
+        "family", "uncle", "aunty", "aunt", "nephew", "niece",
+        "भाई", "बेटा", "बहन", "चाचा", "मामा", "बुआ", "मौसी", "दादा",
+        "दादी", "नाना", "नानी", "रिश्तेदार", "पापा", "माँ",
+    )
+
+    def defend_relative_claim(self, text: str,
+                              sender_id: int | None = None) -> str | None:
+        """Heavy abuse for false relative claims about Sumit.
+
+        Triggers on claims like "Sumit mera bhai hai", "Sumit mere
+        bhai jesa hai", "main Sumit ka chacha hu", "Sumit is my
+        brother". Questions asking about his family, negations and
+        "dost/friend" claims do not trigger. The owner never does.
+        """
+        if sender_id is not None and self.owner_id is not None \
+                and sender_id == self.owner_id:
+            return None
+        low = " " + re.sub(r"\s+", " ", text.lower().strip()) + " "
+        if not any(name in low for name in self.OWNER_NAMES):
+            return None
+        # Negations and information questions go to the AI as normal.
+        if re.search(r"\b(nahi|nhi|nahin|not|isn't|isnt|no relation|"
+                     r"koi rishta nahi|rishta nahi)\b", low):
+            return None
+        if re.search(r"\b(kaun|kon|kya|naam|who|what|kitne|kahan)\b", low) \
+                and not re.search(r"\b(mera|meri|mere|my)\b[^.?!]*"
+                                  r"\b(hai|hu|hoon|is)\b", low):
+            return None
+        rel = "(?:" + "|".join(re.escape(w) for w in self.RELATIVE_WORDS) + ")"
+        name = r"(?:sumit rawat|sumitrawhat|@sumitrawhat|sumit)"
+        patterns = (
+            # Sumit mera bhai hai / Sumit mere bhai jesa hai /
+            # Sumit is like my brother / Sumit is my son
+            rf"{name}\b[^.?!]{{0,30}}\b(?:mera|meri|mere|my)\s+"
+            rf"(?:\w+\s+){{0,2}}?{rel}\b",
+            # mera bhai Sumit hai / my brother is Sumit
+            rf"\b(?:mera|meri|mere|my)\s+{rel}\b[^.?!]{{0,20}}{name}\b",
+            # main Sumit ka chacha hu / me Sumit ka bhai hu /
+            # I am Sumit's brother
+            rf"\b(?:main|me|mai|i am|i'm|im)\b[^.?!]{{0,20}}"
+            rf"{name}(?:'s|\s+(?:ka|ki|ke))\s+{rel}\b",
+            # Sumit ka bhai main hu / Sumit ka rishtedar hu main
+            rf"{name}(?:'s|\s+(?:ka|ki|ke))\s+{rel}\b[^.?!]{{0,20}}"
+            rf"\b(?:main|me|mai|hu|hoon|hun|i am)\b",
+            # Sumit se mera rishta hai / Sumit ke saath rishtedari hai
+            rf"{name}\b[^.?!]{{0,25}}\b(?:rishta|rishtedari|relation)\b"
+            rf"[^.?!]{{0,15}}\b(?:hai|mera|meri)\b",
+        )
+        if any(re.search(pat, low) for pat in patterns):
+            return secrets.choice(self.RELATIVE_CLAIM_REPLIES)
+        return None
+
     def defend_owner(self, text: str) -> str | None:
         low = text.lower()
         if not any(name in low for name in self.OWNER_NAMES):
@@ -2206,7 +2283,8 @@ class AIBot:
                           {"chat_id": chat_id, "action": "typing"}, timeout=10)
         except Exception:
             pass
-        reply = (self.defend_owner(text) or self.lyrics_reply(text)
+        reply = (self.defend_relative_claim(text, sender_id)
+                 or self.defend_owner(text) or self.lyrics_reply(text)
                  or self.ai_reply(text, str(chat_id),
                                   user_style_summary(user_style)))
         self.send(chat_id, reply or "The AI is not responding right now, please try again in a bit.")
