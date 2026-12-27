@@ -18,6 +18,13 @@ Owner commands:
   /provider [name ...]            show/set provider failover order
   /model <provider> <model>       set a provider's model
   /keyhelp                        API key help
+  /broadcast <message>            send to all private users + groups
+  /broadcastusers <message>       send to private users only
+  /broadcastgroups <message>      send to joined groups only
+  /sendto <chat_id> <message>     send to one user/group by id
+  /broadcasthelp                  broadcast help (owner, private only)
+  Reply to any message with /broadcast (etc.) to copy that message
+  (photo, sticker, ...) to the targets instead of typing text.
 
 Configuration comes from environment variables:
   BOT_TOKEN, OWNER_TELEGRAM_ID, AI_API_KEY, AI_MODEL, AI_BASE_URL
@@ -194,7 +201,8 @@ class State:
         self.path = path
         self.data: dict[str, Any] = {"offset": 0, "approved": {}, "pending": {},
                                      "approved_groups": {},
-                                     "pending_groups": {}}
+                                     "pending_groups": {},
+                                     "private_users": {}}
         if path.exists():
             try:
                 loaded = json.loads(path.read_text(encoding="utf-8"))
@@ -442,6 +450,8 @@ class AIBot:
         self.key_store = ApiKeyStore()
         # Guided /addkey flow state, owner private chat only.
         self._key_flow: dict[int, dict[str, str]] = {}
+        # Pause between broadcast sends so Telegram does not rate-limit.
+        self.broadcast_delay = 0.07
 
     # ---------- approval ----------
     def is_approved(self, user_id: int | None) -> bool:
@@ -491,6 +501,27 @@ class AIBot:
         pending[str(user_id)] = record
         self.state.save()
         return notify
+
+    def note_private_user(self, sender: dict[str, Any]) -> None:
+        """Remember everyone who starts/messages the bot privately,
+        so the owner can broadcast to them later."""
+        user_id = sender.get("id")
+        if user_id is None or sender.get("is_bot"):
+            return
+        users = self.state.data.setdefault("private_users", {})
+        record = users.get(str(user_id)) or {}
+        name = " ".join(p for p in [sender.get("first_name"),
+                                    sender.get("last_name")] if p)
+        now = int(time.time())
+        changed = (record.get("name") != name
+                   or record.get("username") != sender.get("username")
+                   or now - int(record.get("last_seen_at", 0)) > 3600)
+        record.update({"name": name, "username": sender.get("username"),
+                       "last_seen_at": now})
+        record.setdefault("first_seen_at", now)
+        users[str(user_id)] = record
+        if changed:
+            self.state.save()
 
     # ---------- group approval ----------
     def is_group_approved(self, chat_id: int | None) -> bool:
@@ -1514,6 +1545,166 @@ class AIBot:
                                    f"{parts[2]}.")
         return True
 
+    # ---------- owner broadcast (private chat only) ----------
+    BROADCAST_COMMANDS = ("/broadcast", "/broadcastusers",
+                          "/broadcastgroups", "/sendto",
+                          "/broadcasthelp")
+
+    def broadcast_targets(self, kind: str) -> list[int]:
+        """Chat ids for a broadcast: 'users', 'groups' or 'all'.
+
+        Private users are everyone known to have started/messaged the
+        bot (tracked in private_users, plus older approved/pending
+        records from before that tracking existed), owner excluded.
+        Groups are every group the bot is known to have joined
+        (approved + pending), de-duplicated.
+        """
+        targets: list[int] = []
+        if kind in ("users", "all"):
+            known: set[int] = set()
+            for key in ("private_users", "approved", "pending",
+                        "notified_starts"):
+                for uid in (self.state.data.get(key) or {}):
+                    try:
+                        known.add(int(uid))
+                    except (TypeError, ValueError):
+                        pass
+            targets += sorted(uid for uid in known
+                              if uid > 0 and uid != self.owner_id)
+        if kind in ("groups", "all"):
+            known_g: set[int] = set()
+            for key in ("approved_groups", "pending_groups"):
+                for gid in (self.state.data.get(key) or {}):
+                    try:
+                        known_g.add(int(gid))
+                    except (TypeError, ValueError):
+                        pass
+            targets += sorted(known_g)
+        return list(dict.fromkeys(targets))
+
+    def _broadcast_help_text(self) -> str:
+        users = len(self.broadcast_targets("users"))
+        groups = len(self.broadcast_targets("groups"))
+        return (
+            "📣 Broadcast (owner only, private chat only)\n"
+            f"Known targets right now: {users} private user(s), "
+            f"{groups} group(s).\n\n"
+            "/broadcast <message> - send to all private users + groups\n"
+            "/broadcastusers <message> - private users only\n"
+            "/broadcastgroups <message> - joined groups only\n"
+            "/sendto <chat_id> <message> - one user/group by id "
+            "(group ids are negative, see /groups)\n"
+            "/broadcasthelp - this help\n\n"
+            "Tip: reply to any message (photo, sticker, video, ...) "
+            "with /broadcast, /broadcastusers, /broadcastgroups or "
+            "/sendto <chat_id> and that message will be copied to the "
+            "targets.\n"
+            "You are not included in broadcasts; use /sendto with your "
+            "own id if you want a copy. Blocked users/groups are "
+            "skipped and counted as failed.")
+
+    def _deliver_broadcast(self, targets: list[int],
+                           text: str = "",
+                           copy_from: tuple[int, int] | None = None
+                           ) -> tuple[int, list[int]]:
+        """Send/copy to every target. Returns (sent, failed_ids)."""
+        sent = 0
+        failed: list[int] = []
+        for index, target in enumerate(targets):
+            if index and self.broadcast_delay:
+                time.sleep(self.broadcast_delay)
+            try:
+                if copy_from is not None:
+                    self.api.call("copyMessage", {
+                        "chat_id": target,
+                        "from_chat_id": copy_from[0],
+                        "message_id": copy_from[1]})
+                else:
+                    for i in range(0, len(text), 3900):
+                        self.api.call("sendMessage", {
+                            "chat_id": target,
+                            "text": text[i:i + 3900]})
+                sent += 1
+            except Exception:
+                # Blocked the bot, deactivated, bot removed from the
+                # group, etc. Count it and keep going.
+                failed.append(target)
+        return sent, failed
+
+    def handle_broadcast_commands(self, chat_id: int, sender_id: int,
+                                  text: str, cmd: str, is_owner: bool,
+                                  is_group: bool,
+                                  message: dict[str, Any]) -> bool:
+        """Owner-only broadcast. Returns True if handled."""
+        if cmd not in self.BROADCAST_COMMANDS:
+            return False
+        if is_group:
+            return True  # stay silent in groups, reveal nothing
+        if not is_owner:
+            self.send(chat_id, "This command is only for the bot owner.")
+            return True
+        if cmd == "/broadcasthelp":
+            self.send(chat_id, self._broadcast_help_text())
+            return True
+        # Everything after the command token is the message text
+        # (newlines kept).
+        rest = text.split(None, 1)[1].strip() if len(text.split(None, 1)) > 1 else ""
+        reply = message.get("reply_to_message") or {}
+        copy_from = None
+        if reply.get("message_id") is not None:
+            copy_from = (chat_id, int(reply["message_id"]))
+        if cmd == "/sendto":
+            parts = rest.split(None, 1)
+            target = None
+            if parts:
+                try:
+                    target = int(parts[0])
+                except ValueError:
+                    target = None
+            if target is None:
+                self.send(chat_id, "Format: /sendto <chat_id> <message>\n"
+                                   "User ids are positive, group ids "
+                                   "negative (see /users and /groups). "
+                                   "Or reply to a message with "
+                                   "/sendto <chat_id> to copy it.")
+                return True
+            body = parts[1].strip() if len(parts) > 1 else ""
+            targets = [target]
+            label = f"chat {target}"
+        else:
+            kind = {"/broadcast": "all",
+                    "/broadcastusers": "users",
+                    "/broadcastgroups": "groups"}[cmd]
+            body = rest
+            targets = self.broadcast_targets(kind)
+            label = {"all": "all private users + groups",
+                     "users": "private users",
+                     "groups": "groups"}[kind]
+        if not body and copy_from is None:
+            self.send(chat_id, f"Format: {cmd} <message>\n"
+                               "Or reply to a message with "
+                               f"{cmd} to copy it.\n\n"
+                               + self._broadcast_help_text())
+            return True
+        if not targets:
+            self.send(chat_id, f"No {label} known yet, nothing sent.")
+            return True
+        # Typed text wins; with no text, copy the replied message.
+        sent, failed = self._deliver_broadcast(
+            targets, text=body,
+            copy_from=None if body else copy_from)
+        lines = [f"📣 Broadcast to {label} done.",
+                 f"Targets: {len(targets)}",
+                 f"Sent: {sent}",
+                 f"Failed: {len(failed)}"]
+        if failed:
+            shown = ", ".join(str(f) for f in failed[:10])
+            extra = f" (+{len(failed) - 10} more)" if len(failed) > 10 else ""
+            lines.append(f"Failed chat ids: {shown}{extra} "
+                         "(blocked/removed/deactivated)")
+        self.send(chat_id, "\n".join(lines))
+        return True
+
     # ---------- handlers ----------
     def send(self, chat_id: int, text: str,
              parse_mode: str | None = None,
@@ -1583,6 +1774,8 @@ class AIBot:
         # Inside an approved group every member can use the bot; in
         # private chats the per-user approval decides as before.
         has_access = group_approved or self.is_approved(sender_id)
+        if not is_group:
+            self.note_private_user(sender)
 
         # Owner group commands work everywhere, even in a group that is
         # not approved yet (that is how the owner approves it in place).
@@ -1656,6 +1849,11 @@ class AIBot:
         # Owner API key commands: private chat only, silent in groups.
         if self.handle_key_commands(chat_id, sender_id, text, cmd,
                                     is_owner, is_group):
+            return
+
+        # Owner broadcast commands: private chat only, silent in groups.
+        if self.handle_broadcast_commands(chat_id, sender_id, text, cmd,
+                                          is_owner, is_group, message):
             return
 
         # Unapproved group: stay completely silent there (no refusal
@@ -1980,6 +2178,9 @@ class AIBot:
                     "/approvegroup [chat_id], /unapprovegroup [chat_id]."
                     + ("\nAPI keys (private chat): /addkey, /keys, "
                        "/removekey, /provider, /model, /keyhelp."
+                       "\nBroadcast (private chat): /broadcast, "
+                       "/broadcastusers, /broadcastgroups, /sendto, "
+                       "/broadcasthelp."
                        if not is_group else ""))
             self.send(chat_id, help_text)
             return
@@ -2040,6 +2241,11 @@ class AIBot:
                         ("provider", "Show/set provider failover order"),
                         ("model", "Show/set provider model"),
                         ("keyhelp", "API key help"),
+                        ("broadcast", "Broadcast to users+groups: /broadcast <msg>"),
+                        ("broadcastusers", "Broadcast to private users only"),
+                        ("broadcastgroups", "Broadcast to joined groups only"),
+                        ("sendto", "Send to one chat: /sendto <chat_id> <msg>"),
+                        ("broadcasthelp", "Broadcast help"),
                         ("stickers", "Sticker pool stats"),
                         ("style", "Learned user styles")]]
                 self.api.call("setMyCommands", {"commands": admin, "scope": {

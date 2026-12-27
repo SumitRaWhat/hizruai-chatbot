@@ -18,6 +18,7 @@ usage tracking, and a personality that talks like its owner.
 - Short, rough Hinglish replies in the owner's talking style
 - English bot messages and command descriptions
 - Command menu registered with Telegram, admin commands visible only to the owner
+- Owner broadcast: the owner can message everyone who started the bot privately and/or every group the bot has joined (`/broadcast`, `/broadcastusers`, `/broadcastgroups`, `/sendto <chat_id>`), including copying a replied photo/sticker/message to all targets; blocked chats are skipped and counted
 - Owner-managed API keys: the owner can add multiple keys for Gemini, Grok (xAI), OpenAI, Claude, DeepSeek, OpenRouter and Mistral from private chat; the bot rotates between keys and fails over to the next key/provider on rate-limit or auth errors, with the built-in Gemini access as the final fallback
 
 ## Commands
@@ -47,6 +48,11 @@ usage tracking, and a personality that talks like its owner.
 - `/provider [name ...]` - Show or set the provider failover order
 - `/model <provider> <model>` - Set a provider's model (`reset` for default)
 - `/keyhelp` - API key help
+- `/broadcast <message>` - Send to all private users + joined groups (owner, private chat only; reply to a message to copy it instead)
+- `/broadcastusers <message>` - Broadcast to private users only
+- `/broadcastgroups <message>` - Broadcast to joined groups only
+- `/sendto <chat_id> <message>` - Send to one user/group by id
+- `/broadcasthelp` - Broadcast help and current target counts
 
 ## Setup
 
