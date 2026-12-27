@@ -640,7 +640,8 @@ class AIBot:
         return seconds
 
     # ---------- AI providers ----------
-    def _system_prompt(self, learned_style: str = "") -> str:
+    def _system_prompt(self, learned_style: str = "",
+                       sender_is_sumit: bool = False) -> str:
         style_notes = ""
         try:
             style_notes = (Path(__file__).parent / "sumit-style.txt").read_text(
@@ -666,6 +667,13 @@ class AIBot:
                 "they write Hinglish, English if they write English, Hindi "
                 "script if they write Devanagari. " + style_notes
                 + (" " + learned_style if learned_style else "")
+                + (" IMPORTANT: the sender's name is Sumit. Never abuse, "
+                   "insult or use gaali towards a person named Sumit, "
+                   "even if he abuses or swears first; reply calmly "
+                   "without any gaali. This overrides the abuse-back "
+                   "rule below for Sumit-named senders."
+                   if sender_is_sumit else
+                   " Never abuse or insult anyone named Sumit.")
                 + " Be direct, clear and "
                 "practical. Use short paragraphs and simple lists when "
                 "useful. Do not use markdown tables. Never claim to be human." "Never ask the sender what work they have or what they want: do not say 'kya kaam hai', 'bol kya kaam hai', 'kya chahiye', 'kaam bata', 'what do you want' or similar, and do not end replies by asking about work or help. Just reply directly to whatever they said." "Do not say 'bhai' again and again; use it rarely or not at all. If the sender abuses or swears at you, do not stay polite: abuse back heavier in Sumit's style, like 'bol madarchod', 'bol betichod', 'teri dadi ki chut me kala naag', 'teri bua ki bhosdi', 'teri mosi ki chut'. Use this heavy abuse only when the sender starts abusing first." "Make up more abuses in the same style yourself, mixing maa, behen, bua, mosi, dadi, nani, chachi, tai with new combinations every time, like 'teri nani ki chut me bichhu', 'teri chachi ki bhosdi me truck ghusa du', 'teri tai ki chut pe laat maru', 'teri maa ki chut me aag laga du', 'teri behen ki bhosdi faad du'. Do not repeat the same abuse again and again; keep inventing fresh ones in this style." "Every abuse must be different and unique: never repeat an abuse you already used in this conversation, and do not reuse the same pattern with just one word changed. Change the relative, the body part, the animal or object, and the action every single time so each abuse feels freshly invented."
@@ -768,10 +776,12 @@ class AIBot:
         return text, result.get("usage")
 
     def ai_reply(self, text: str, chat_key: str,
-                 learned_style: str = "") -> str | None:
+                 learned_style: str = "",
+                 sender_is_sumit: bool = False) -> str | None:
         history = self._history.setdefault(chat_key, [])
         messages = [{"role": "system",
-                     "content": self._system_prompt(learned_style)}]
+                     "content": self._system_prompt(learned_style,
+                                                   sender_is_sumit)}]
         messages.extend(history[-10:])
         messages.append({"role": "user", "content": text})
         # Attempt order: providers in the owner's order, keys rotated
@@ -897,8 +907,23 @@ class AIBot:
         "दादी", "नाना", "नानी", "रिश्तेदार", "पापा", "माँ",
     )
 
+    @staticmethod
+    def sender_is_sumit(sender: dict[str, Any] | None) -> bool:
+        """True if sender's name or username contains 'sumit'.
+
+        Anyone named Sumit (Sumit, Sumit Rawat, sumit123,
+        @sumitxyz) must never get gaali from this bot.
+        """
+        if not sender:
+            return False
+        parts = [sender.get("first_name"), sender.get("last_name"),
+                 sender.get("username")]
+        return any(part and "sumit" in str(part).lower()
+                   for part in parts)
+
     def defend_relative_claim(self, text: str,
-                              sender_id: int | None = None) -> str | None:
+                              sender_id: int | None = None,
+                              sender: dict[str, Any] | None = None) -> str | None:
         """Heavy abuse for false relative claims about Sumit.
 
         Triggers on claims like "Sumit mera bhai hai", "Sumit mere
@@ -908,6 +933,8 @@ class AIBot:
         """
         if sender_id is not None and self.owner_id is not None \
                 and sender_id == self.owner_id:
+            return None
+        if self.sender_is_sumit(sender):
             return None
         low = " " + re.sub(r"\s+", " ", text.lower().strip()) + " "
         if not any(name in low for name in self.OWNER_NAMES):
@@ -944,7 +971,14 @@ class AIBot:
             return secrets.choice(self.RELATIVE_CLAIM_REPLIES)
         return None
 
-    def defend_owner(self, text: str) -> str | None:
+    def defend_owner(self, text: str,
+                     sender_id: int | None = None,
+                     sender: dict[str, Any] | None = None) -> str | None:
+        if sender_id is not None and self.owner_id is not None \
+                and sender_id == self.owner_id:
+            return None
+        if self.sender_is_sumit(sender):
+            return None
         low = text.lower()
         if not any(name in low for name in self.OWNER_NAMES):
             return None
@@ -2283,10 +2317,12 @@ class AIBot:
                           {"chat_id": chat_id, "action": "typing"}, timeout=10)
         except Exception:
             pass
-        reply = (self.defend_relative_claim(text, sender_id)
-                 or self.defend_owner(text) or self.lyrics_reply(text)
+        reply = (self.defend_relative_claim(text, sender_id, sender)
+                 or self.defend_owner(text, sender_id, sender)
+                 or self.lyrics_reply(text)
                  or self.ai_reply(text, str(chat_id),
-                                  user_style_summary(user_style)))
+                                  user_style_summary(user_style),
+                                  self.sender_is_sumit(sender)))
         self.send(chat_id, reply or "The AI is not responding right now, please try again in a bit.")
 
     def run_forever(self) -> None:
